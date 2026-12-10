@@ -577,7 +577,7 @@ impl<'a> DirectRenderer<'a> {
         let notes_snapshot = score.notes.clone();
         let render_index = RenderIndex::new(&score.active_notes, &notes_snapshot);
         let mut x_offset = 0.0;
-        if should_render_segments_parallel(layout) {
+        if renders_segment_rasters(layout) {
             // The page chrome is drawn on this thread while the workers render
             // the segments; the segments are composited over it afterwards.
             let score: &Score = score;
@@ -2456,8 +2456,13 @@ fn note_asset_path(cfg: &DrawingConfig, name: &str) -> Option<PathBuf> {
     if path.exists() { Some(path) } else { None }
 }
 
-fn should_render_segments_parallel(layout: &Layout) -> bool {
-    layout.segments.len() > 1 && worker_threads() > 1
+/// Whether the segments are drawn into rasters of their own and composited,
+/// rather than straight onto the page. The two ways place text and edges a
+/// fraction of a pixel apart, so the choice follows from the chart alone: not
+/// from the size of the pool, with which the pixels would change from one
+/// machine to the next. A pool of one thread renders the rasters in turn.
+fn renders_segment_rasters(layout: &Layout) -> bool {
+    layout.segments.len() > 1
 }
 
 #[cfg(feature = "system-fonts")]
