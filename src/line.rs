@@ -112,7 +112,9 @@ fn parse_score_data(data: &str) -> Vec<(Fraction, [char; 2])> {
     fn pairs<T: Copy + Into<char>>(items: &[T]) -> Vec<(Fraction, [char; 2])> {
         let len = items.len() as i64;
         items
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .enumerate()
             .map(|(i, pair)| (i, [pair[0].into(), pair[1].into()]))
             .filter(|(_, pair)| *pair != ['0', '0'])
@@ -134,8 +136,9 @@ fn is_ascii_word(byte: u8) -> bool {
 
 /// What `RE_META` and `RE_SCORE` make of a trimmed line whose header and the
 /// character after it are ASCII: the line type with the header and data, or
-/// `Some(None)` for a comment. `None` when a non-ASCII character is in the way
-/// and the regexes have to decide.
+/// `Some(None)` for a comment. `None` when the regexes have to decide: a
+/// non-ASCII character is in the way, or the data holds a line feed, which
+/// their `.` does not match.
 fn split_ascii_line(line: &str) -> Option<Option<(LineType, &str, &str)>> {
     let Some(rest) = line.strip_prefix('#') else {
         return Some(None);
@@ -156,15 +159,19 @@ fn split_ascii_line(line: &str) -> Option<Option<(LineType, &str, &str)>> {
         return Some(None);
     }
     let header = &rest[..end];
-    Some(if delimiter == b':' {
+    let (line_type, data) = if delimiter == b':' {
         // `^#(\w+):\s*(.*)$`
-        Some((LineType::Score, header, rest[end + 1..].trim_start()))
+        (LineType::Score, rest[end + 1..].trim_start())
     } else if char::from(delimiter).is_whitespace() {
         // `^#(\w+)\s+(.*)$`
-        Some((LineType::Meta, header, rest[end..].trim_start()))
+        (LineType::Meta, rest[end..].trim_start())
     } else {
-        None
-    })
+        return Some(None);
+    };
+    if data.contains('\n') {
+        return None;
+    }
+    Some(Some((line_type, header, data)))
 }
 
 /// The bar of a score header: three ASCII digits.
@@ -551,6 +558,12 @@ mod tests {
         "#a0013: 14",
         "#00013 14",
         "\u{feff}#00013: 14",
+        "#TITLE alpha\nbeta",
+        "#TITLE \n beta",
+        "#TITLE alpha\rbeta",
+        "#00013: 14\n24",
+        "#00013:\n14",
+        "#BPM01: 120\n",
     ];
 
     #[test]
