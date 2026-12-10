@@ -11,6 +11,7 @@
 //! - translate-only image draws are bilinearly resampled at fractional offsets
 //!   (tiny-skia would silently switch such patterns to nearest-neighbour).
 
+use rayon::prelude::*;
 use std::sync::Arc;
 
 use super::aaa;
@@ -964,14 +965,15 @@ fn blend_solid_span(dst: &mut [u8], coverage: &[u8], src: [u32; 4]) {
     }
 }
 
-/// Fewest pixels per thread worth a thread of its own in a banded fill: a
-/// segment raster (under 1 Mpx) is filled on its own worker thread, the page
-/// (15 Mpx and more) over a dozen bands.
+/// Fewest pixels of a band in a banded fill or composite: a segment raster
+/// (under 1 Mpx) is filled by the task that draws it, the page (15 Mpx and
+/// more) over a dozen bands. Smaller bands were no faster for one render and
+/// slower for concurrent ones.
 const BAND_MIN_PIXELS: usize = 1024 * 1024;
 
 /// Calls `f(band, first_row)` for consecutive bands of whole rows of `rows`
-/// (`row_bytes` each), in parallel when `pixels` (the pixels written) is large
-/// enough to pay for the threads.
+/// (`row_bytes` each), on the worker pool when `pixels` (the pixels written)
+/// make more than one band.
 fn for_each_row_band(
     rows: &mut [u8],
     row_bytes: usize,
@@ -979,20 +981,17 @@ fn for_each_row_band(
     f: impl Fn(&mut [u8], usize) + Sync,
 ) {
     let row_count = rows.len().checked_div(row_bytes).unwrap_or(0);
-    let threads = super::worker_threads()
+    let bands = super::worker_threads()
         .min((pixels / BAND_MIN_PIXELS).max(1))
         .min(row_count);
-    if threads <= 1 {
+    if bands <= 1 {
         f(rows, 0);
         return;
     }
-    let band = row_count.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (b, chunk) in rows.chunks_mut(band * row_bytes).enumerate() {
-            let f = &f;
-            scope.spawn(move || f(chunk, b * band));
-        }
-    });
+    let band = row_count.div_ceil(bands);
+    rows.par_chunks_mut(band * row_bytes)
+        .enumerate()
+        .for_each(|(b, chunk)| f(chunk, b * band));
 }
 
 /// `blend_legacy` with one coverage value for a whole run of pixels, written
@@ -1152,8 +1151,8 @@ fn blit_translated(dst: &mut PixmapMut<'_>, image: &Pixmap, tx: f32, ty: f32, de
 /// Runs translated blits in draw order over one set of parallel row bands.
 ///
 /// This is the page composite of the segment rasters (~14 Mpx on a large chart):
-/// all of them share one thread scope, and the common case (integer x offset,
-/// opaque source, fully covered pixel) is a vectorizable two-row lerp.
+/// all of them share one pass over the bands, and the common case (integer x
+/// offset, opaque source, fully covered pixel) is a vectorizable two-row lerp.
 fn run_blits(dst: &mut PixmapMut<'_>, blits: &[TranslatedBlit<'_>]) {
     let Some(y0) = blits.iter().map(|b| b.y0).min() else {
         return;
@@ -1175,18 +1174,15 @@ fn run_blits(dst: &mut PixmapMut<'_>, blits: &[TranslatedBlit<'_>]) {
             }
         }
     };
-    let threads = super::worker_threads().min((pixels / BAND_MIN_PIXELS).max(1));
-    if threads <= 1 {
+    let bands = super::worker_threads().min((pixels / BAND_MIN_PIXELS).max(1));
+    if bands <= 1 {
         band_rows(rows, y0);
         return;
     }
-    let band = ((y1 - y0) as usize).div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (b, chunk) in rows.chunks_mut(band * row_bytes).enumerate() {
-            let band_rows = &band_rows;
-            scope.spawn(move || band_rows(chunk, y0 + (b * band) as i64));
-        }
-    });
+    let band = ((y1 - y0) as usize).div_ceil(bands);
+    rows.par_chunks_mut(band * row_bytes)
+        .enumerate()
+        .for_each(|(b, chunk)| band_rows(chunk, y0 + (b * band) as i64));
 }
 
 struct TranslatedBlit<'a> {

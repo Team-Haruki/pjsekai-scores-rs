@@ -25,6 +25,7 @@ image = [
     "dep:crc32fast",
     "dep:zune-jpeg",
     "dep:mozjpeg-rs",
+    "dep:rayon",
 ]
 # With `image`: resolve font families that are not in font_paths/font_dirs
 # (and generic ones such as sans-serif) from the system fonts via fontdb.
@@ -50,6 +51,10 @@ zune-jpeg = { version = "0.5", optional = true }
 # libjpeg-turbo-compatible output (same scan data), NEON and AVX2, no unsafe code.
 mozjpeg-rs = { version = "0.9", optional = true, default-features = false, features = ["fast-yuv"] }
 fontdb = { version = "0.24", optional = true }
+# The worker pool of the raster renderer: a page render is some fifty short
+# tasks (segments, fill and composite bands, PNG bands), and a thread for each
+# does not scale once renders run concurrently.
+rayon = { version = "1", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 
 [profile.release]

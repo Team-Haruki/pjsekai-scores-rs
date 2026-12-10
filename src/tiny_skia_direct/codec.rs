@@ -2,6 +2,7 @@
 //! tiny-skia pixmaps, and PNG (`png` + zlib-rs) / JPEG (mozjpeg-rs) encoding of
 //! the rendered page.
 
+use rayon::prelude::*;
 use tiny_skia::{IntSize, Pixmap, PixmapRef};
 
 use super::JpegSubsampling;
@@ -118,12 +119,13 @@ pub(super) fn encode_png(pixmap: PixmapRef<'_>) -> Option<Vec<u8>> {
     let row_bytes = width * 4;
     let band_rows = (PNG_BAND_PIXELS / width).max(1);
     let band_count = height.div_ceil(band_rows);
-    let bands = run_indexed(band_count, |index| {
-        let rows = index * band_rows..((index + 1) * band_rows).min(height);
-        deflate_png_band(pixmap.data(), row_bytes, rows, index + 1 == band_count)
-    })
-    .into_iter()
-    .collect::<Option<Vec<PngBand>>>()?;
+    let bands = (0..band_count)
+        .into_par_iter()
+        .map(|index| {
+            let rows = index * band_rows..((index + 1) * band_rows).min(height);
+            deflate_png_band(pixmap.data(), row_bytes, rows, index + 1 == band_count)
+        })
+        .collect::<Option<Vec<PngBand>>>()?;
 
     // The zlib stream: header (32 KiB window, "fast" level hint), the bands,
     // and the Adler-32 of everything that was deflated.
@@ -275,49 +277,6 @@ fn adler32_combine(first: u32, second: u32, second_len: usize) -> u32 {
     let a = (a1 + a2 + BASE - 1) % BASE;
     let b = (b1 + b2 + len * (a1 + BASE - 1)) % BASE;
     (b as u32) << 16 | a as u32
-}
-
-/// `f(0), f(1), .. f(count - 1)`, computed on up to `worker_threads()` threads.
-fn run_indexed<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let threads = super::worker_threads().min(count);
-    if threads <= 1 {
-        return (0..count).map(f).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<T>> = Vec::new();
-    results.resize_with(count, || None);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= count {
-                            return done;
-                        }
-                        done.push((index, f(index)));
-                    }
-                })
-            })
-            .collect();
-        for worker in workers {
-            match worker.join() {
-                Ok(done) => {
-                    for (index, value) in done {
-                        results[index] = Some(value);
-                    }
-                }
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-    });
-    results
-        .into_iter()
-        .map(|value| value.expect("every index is computed once"))
-        .collect()
 }
 
 /// Baseline JPEG with optimized Huffman tables through mozjpeg-rs in its

@@ -15,6 +15,7 @@ mod raster;
 mod system_fonts;
 mod text;
 
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -49,7 +50,6 @@ static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
 const NOTE_ASSET_CACHE_MAX_ENTRIES: usize = 4;
 static NOTE_ASSET_CACHE: LazyLock<Mutex<HashMap<NoteAssetsKey, Arc<NoteAssets>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static WORKER_THREADS: OnceLock<usize> = OnceLock::new();
 /// Recently drawn jackets, decoded (most recent last); at most this many.
 const JACKET_CACHE_MAX_ENTRIES: usize = 8;
 static JACKET_CACHE: LazyLock<Mutex<Vec<(FontFileKey, Image)>>> =
@@ -181,7 +181,7 @@ impl fmt::Display for SkiaDirectError {
             SkiaDirectError::InvalidSize => f.write_str("chart has an invalid raster size"),
             SkiaDirectError::Surface => f.write_str("failed to create tiny-skia raster pixmap"),
             SkiaDirectError::RenderWorker => {
-                f.write_str("tiny-skia segment render worker panicked")
+                f.write_str("tiny-skia render worker panicked or could not be started")
             }
             SkiaDirectError::Io { path, source } => {
                 write!(f, "failed to read image asset {}: {source}", path.display())
@@ -262,6 +262,15 @@ pub fn score_to_skia_image_with_stats(
     lyric: Option<&Lyric>,
     format: SkiaImageFormat,
 ) -> Result<SkiaImageOutput, SkiaDirectError> {
+    render_pool()?.install(|| render_image(drawing, score, lyric, format))
+}
+
+fn render_image(
+    drawing: &mut Drawing,
+    score: &mut Score,
+    lyric: Option<&Lyric>,
+    format: SkiaImageFormat,
+) -> Result<SkiaImageOutput, SkiaDirectError> {
     let total_started = Instant::now();
     let prepared = prepare_render(drawing, score)?;
     let setup_started = Instant::now();
@@ -318,6 +327,14 @@ pub fn score_to_skia_image_with_stats(
 }
 
 pub fn score_to_skia_raster(
+    drawing: &mut Drawing,
+    score: &mut Score,
+    lyric: Option<&Lyric>,
+) -> Result<SkiaRasterOutput, SkiaDirectError> {
+    render_pool()?.install(|| render_raster(drawing, score, lyric))
+}
+
+fn render_raster(
     drawing: &mut Drawing,
     score: &mut Score,
     lyric: Option<&Lyric>,
@@ -721,8 +738,8 @@ impl<'a> DirectRenderer<'a> {
         Ok(())
     }
 
-    /// Renders every segment on worker threads; `while_rendering` runs on the
-    /// calling thread in the meantime.
+    /// Renders every segment on the worker pool; `while_rendering` runs
+    /// alongside. A segment that panics is `SkiaDirectError::RenderWorker`.
     fn render_segment_rasters(
         &self,
         score: &Score,
@@ -730,65 +747,44 @@ impl<'a> DirectRenderer<'a> {
         layout: &Layout,
         notes_snapshot: &[NoteData],
         render_index: &RenderIndex,
-        while_rendering: impl FnOnce() -> Result<(), SkiaDirectError>,
+        while_rendering: impl FnOnce() -> Result<(), SkiaDirectError> + Send,
     ) -> Result<Vec<SegmentRaster>, SkiaDirectError> {
         if layout.segments.is_empty() {
             while_rendering()?;
             return Ok(Vec::new());
         }
 
-        std::thread::scope(|scope| {
-            let drawing = self.drawing;
-            let worker_count = worker_threads().min(layout.segments.len());
-            let chunk_size = layout.segments.len().div_ceil(worker_count);
-            let handles: Vec<_> = layout
+        let drawing = self.drawing;
+        let render = || {
+            layout
                 .segments
-                .chunks(chunk_size)
-                .enumerate()
-                .map(|(chunk_idx, segments)| {
-                    let start_idx = chunk_idx * chunk_size;
-                    let styles = self.styles.clone();
-                    let note_assets = Arc::clone(&self.note_assets);
-                    let custom_typefaces = self.custom_typefaces.clone();
-                    scope.spawn(move || {
-                        let renderer = DirectRenderer {
-                            drawing,
-                            styles,
-                            custom_typefaces,
-                            note_assets,
-                            font_cache: Mutex::new(HashMap::new()),
-                        };
-                        let mut rasters = Vec::with_capacity(segments.len());
-                        for (offset, segment) in segments.iter().enumerate() {
-                            rasters.push((
-                                start_idx + offset,
-                                renderer.render_segment_raster(
-                                    score,
-                                    lyric,
-                                    segment,
-                                    notes_snapshot,
-                                    render_index,
-                                )?,
-                            ));
-                        }
-                        Ok::<_, SkiaDirectError>(rasters)
-                    })
-                })
-                .collect();
-            let while_rendering = while_rendering();
-            let mut rasters = Vec::new();
-            rasters.resize_with(layout.segments.len(), || None);
-            for handle in handles {
-                for (idx, raster) in handle.join().map_err(|_| SkiaDirectError::RenderWorker)?? {
-                    rasters[idx] = Some(raster);
-                }
-            }
-            while_rendering?;
-            rasters
-                .into_iter()
-                .map(|raster| raster.ok_or(SkiaDirectError::Surface))
-                .collect()
-        })
+                .par_iter()
+                .map_init(
+                    || DirectRenderer {
+                        drawing,
+                        styles: self.styles.clone(),
+                        custom_typefaces: self.custom_typefaces.clone(),
+                        note_assets: Arc::clone(&self.note_assets),
+                        font_cache: Mutex::new(HashMap::new()),
+                    },
+                    |renderer, segment| {
+                        catch_panic(|| {
+                            renderer.render_segment_raster(
+                                score,
+                                lyric,
+                                segment,
+                                notes_snapshot,
+                                render_index,
+                            )
+                        })
+                        .unwrap_or(Err(SkiaDirectError::RenderWorker))
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let (while_rendering, rasters) = rayon::join(while_rendering, render);
+        while_rendering?;
+        rasters
     }
 
     fn render_segment_raster(
@@ -2192,29 +2188,15 @@ impl NoteAssets {
 
     fn decode(cfg: &DrawingConfig, paths: &[(String, PathBuf)]) -> Self {
         // Decoding the ~40 sprites with the pure-Rust `png` crate runs in parallel.
-        let workers = worker_threads().clamp(1, 8);
-        let chunk_size = paths.len().div_ceil(workers).max(1);
-        let images: HashMap<String, Image> = std::thread::scope(|scope| {
-            let handles: Vec<_> = paths
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .filter_map(|(name, path)| {
-                                let bytes = fs::read(path).ok()?;
-                                let image = codec::decode_image(&bytes)?;
-                                Some((name.clone(), Arc::new(image)))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().unwrap_or_default())
-                .collect()
-        });
+        // A sprite that fails to decode, even by a panic, is left out.
+        let images: HashMap<String, Image> = paths
+            .par_iter()
+            .filter_map(|(name, path)| {
+                let bytes = fs::read(path).ok()?;
+                let image = catch_panic(|| codec::decode_image(&bytes))??;
+                Some((name.clone(), Arc::new(image)))
+            })
+            .collect();
 
         let mut sliced_notes = HashMap::new();
         let note_height = cfg.lane_width as f64 / 64.0 * 56.0 * 2.0;
@@ -2512,14 +2494,50 @@ fn system_default_typeface(_: FontStyle, _: &[Unichar]) -> Option<Typeface> {
     None
 }
 
-/// `available_parallelism`, read once: on Linux it parses cgroup files, which is
-/// not free on a per-draw path.
+/// The worker pool every render of the process runs in, started by the first
+/// one (`RAYON_NUM_THREADS` sizes it; the default is `available_parallelism`).
+/// A thread per segment and per band, as before 0.6.1, spent more time creating
+/// threads than drawing once several renders ran at the same time.
+///
+/// The pool belongs to the process that started it: threads do not exist in a
+/// forked child, where a render would wait on them forever, so a child starts
+/// a pool of its own. That is also why this is not rayon's global pool.
+///
+/// `SkiaDirectError::RenderWorker` if the threads cannot be started.
+fn render_pool() -> Result<Arc<rayon::ThreadPool>, SkiaDirectError> {
+    static POOL: Mutex<Option<(u32, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+
+    let process = std::process::id();
+    let mut pool = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((owner, threads)) = pool.as_ref()
+        && *owner == process
+    {
+        return Ok(Arc::clone(threads));
+    }
+    let threads = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .thread_name(|index| format!("pjs-render-{index}"))
+            .build()
+            .map_err(|_| SkiaDirectError::RenderWorker)?,
+    );
+    if let Some((_, inherited)) = pool.replace((process, Arc::clone(&threads))) {
+        // Left over from the parent of a fork: it has no threads to shut down here.
+        std::mem::forget(inherited);
+    }
+    Ok(threads)
+}
+
+/// Threads of the pool the current render runs in.
 fn worker_threads() -> usize {
-    *WORKER_THREADS.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(|threads| threads.get())
-            .unwrap_or(1)
-    })
+    rayon::current_num_threads()
+}
+
+/// `f()`, or `None` if it panics: a task on the pool must not take the render
+/// that waits for it down with a panic of its own.
+fn catch_panic<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
 fn segment_score(source: &Score) -> Score {
@@ -3844,6 +3862,12 @@ mod tests {
     use crate::Drawing;
     use crate::score_json::parse_score_json;
     use tiny_skia::{Color, Pixmap};
+
+    #[test]
+    fn pool_task_panics_are_caught() {
+        assert_eq!(super::catch_panic(|| 7), Some(7));
+        assert_eq!(super::catch_panic(|| -> u8 { panic!("task panic") }), None);
+    }
 
     #[test]
     fn png_round_trips_unpremultiplied_rgba_pixels() {
