@@ -238,8 +238,16 @@ impl<'a> Canvas<'a> {
         self.state.transform
     }
 
+    /// `PixmapMut::fill`, over parallel row bands on a large surface: a freshly
+    /// allocated page is first touched here, so the page faults spread over cores.
     pub(super) fn clear(&mut self, color: Color) {
-        self.pixmap.fill(color);
+        let c = color.premultiply().to_color_u8();
+        let pixel = [c.red(), c.green(), c.blue(), c.alpha()];
+        let row_bytes = self.pixmap.width() as usize * 4;
+        let pixels = self.pixmap.width() as usize * self.pixmap.height() as usize;
+        for_each_row_band(self.pixmap.data_mut(), row_bytes, pixels, |band, _| {
+            band.as_chunks_mut::<4>().0.fill(pixel);
+        });
     }
 
     pub(super) fn save(&mut self) {
@@ -444,9 +452,12 @@ impl<'a> Canvas<'a> {
             })
         };
         let row_bytes = width as usize * 4;
-        let data = self.pixmap.data_mut();
-        for (y, row) in rows {
-            let line = &mut data[y as usize * row_bytes..][..row_bytes];
+        let Some(&(first_y, _)) = rows.first() else {
+            return;
+        };
+        let data =
+            &mut self.pixmap.data_mut()[first_y as usize * row_bytes..][..rows.len() * row_bytes];
+        let blend_row = |line: &mut [u8], (y, row): (i64, i64)| {
             let blend_at = |line: &mut [u8], x: i64, alpha: u32| {
                 let alpha = if aa_clip.is_some() {
                     div255(alpha * clip_cov(x, y))
@@ -467,7 +478,7 @@ impl<'a> Canvas<'a> {
                     ((row * (r - l)) >> 8) as u32
                 };
                 blend_at(line, l >> 8, alpha);
-                continue;
+                return;
             }
             if let Some(col) = left_alpha {
                 blend_at(line, left - 1, combine(row, col));
@@ -486,7 +497,15 @@ impl<'a> Canvas<'a> {
             if let Some(col) = right_alpha {
                 blend_at(line, right, combine(row, col));
             }
-        }
+        };
+        // Rows are independent; a page-sized fill (the page background) runs
+        // over parallel row bands.
+        let pixels = rows.len() * (((r - 1) >> 8) - (l >> 8) + 1) as usize;
+        for_each_row_band(data, row_bytes, pixels, |band, first_row| {
+            for (line, &row) in band.chunks_exact_mut(row_bytes).zip(&rows[first_row..]) {
+                blend_row(line, row);
+            }
+        });
     }
 
     pub(super) fn draw_line(&mut self, p0: (f32, f32), p1: (f32, f32), paint: &Paint) {
@@ -943,6 +962,37 @@ fn blend_solid_span(dst: &mut [u8], coverage: &[u8], src: [u32; 4]) {
             }
         }
     }
+}
+
+/// Fewest pixels per thread worth a thread of its own in a banded fill: a
+/// segment raster (under 1 Mpx) is filled on its own worker thread, the page
+/// (15 Mpx and more) over a dozen bands.
+const BAND_MIN_PIXELS: usize = 1024 * 1024;
+
+/// Calls `f(band, first_row)` for consecutive bands of whole rows of `rows`
+/// (`row_bytes` each), in parallel when `pixels` (the pixels written) is large
+/// enough to pay for the threads.
+fn for_each_row_band(
+    rows: &mut [u8],
+    row_bytes: usize,
+    pixels: usize,
+    f: impl Fn(&mut [u8], usize) + Sync,
+) {
+    let row_count = rows.len().checked_div(row_bytes).unwrap_or(0);
+    let threads = super::worker_threads()
+        .min((pixels / BAND_MIN_PIXELS).max(1))
+        .min(row_count);
+    if threads <= 1 {
+        f(rows, 0);
+        return;
+    }
+    let band = row_count.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (b, chunk) in rows.chunks_mut(band * row_bytes).enumerate() {
+            let f = &f;
+            scope.spawn(move || f(chunk, b * band));
+        }
+    });
 }
 
 /// `blend_legacy` with one coverage value for a whole run of pixels, written
