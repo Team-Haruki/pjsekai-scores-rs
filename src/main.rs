@@ -418,18 +418,25 @@ fn parse_music_meta(value: &str) -> Result<MusicMeta, Box<dyn std::error::Error>
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     struct TestDir(PathBuf);
 
     impl TestDir {
         fn new() -> Self {
+            // Tests run in parallel and the clock may tick in microseconds, so
+            // the time alone does not keep two directories apart.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("system time after Unix epoch")
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("pjsekai-scores-cli-{}-{nonce}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "pjsekai-scores-cli-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::create_dir_all(&path).expect("create test directory");
             Self(path)
         }
