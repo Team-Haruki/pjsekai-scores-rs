@@ -192,7 +192,7 @@ Everything is pure Rust: no C/C++ toolchain, no Skia download and no FreeType, f
 
 | Feature | Default | What it adds |
 |---|---|---|
-| `image` | no | PNG/JPEG/raster output (tiny-skia, skrifa, png with zlib-rs, zune-jpeg, mozjpeg-rs); the PyPI wheels and the release CLI binaries include it |
+| `image` | no | PNG/JPEG/raster output (tiny-skia, skrifa, png and flate2 with zlib-rs, zune-jpeg, mozjpeg-rs, rayon); the PyPI wheels and the release CLI binaries include it |
 | `cli` | no | The `pjsekai-scores-rs` binary and its `clap` dependency; the library itself never needs clap |
 | `system-fonts` | no | With `image`: CSS font families that are not in `font_paths` / `font_dirs` resolve from the system fonts (fontdb) |
 | `python` | no | PyO3 bindings (the PyPI wheels use `python` + `image`) |
@@ -537,7 +537,7 @@ pjsekai-scores-rs/
     ├── lib.rs          # Crate root + PyO3 module registration
     ├── fraction.rs     # Exact rational arithmetic (wraps num::Rational64)
     ├── meta.rs         # Score metadata (title, artist, difficulty, …)
-    ├── line.rs         # .sus format line parser (LazyLock regexes, base36)
+    ├── line.rs         # .sus format line parser (ASCII fast paths, regex fallback, base36)
     ├── score.rs        # Score struct + 3-pass note linking + timing
     ├── score_json.rs   # Project SEKAI custom chart JSON parser
     ├── lyric.rs        # Lyric / Word structs + parser
@@ -563,8 +563,9 @@ pjsekai-scores-rs/
 - The opt-in `image` feature enables direct PNG/JPEG output and `Drawing.raster()` on a pure-Rust renderer: tiny-skia for pixels, skrifa for fonts. It emulates what Skia rasterized on Linux (analytic anti-aliasing, FreeType-style glyph masks), so output stays close to the Skia renderer it replaced in 0.6.0. It needs no C/C++ toolchain and no system libraries, and builds as a static musl binary. Its raster is always `rgba8888` premultiplied, and the Python module reports the renderer in `pjsekai_scores_rs.RASTER_BACKEND` (`"tiny-skia"`). Set `PJSEKAI_SCORES_TINY_SKIA_HINTING=0` to draw unhinted glyph outlines.
 - Text uses the fonts from `font_paths` / `font_dirs` (CLI `--font-path` / `--font-dir`). The `system-fonts` feature (`--features image,system-fonts`, or `cli,image,system-fonts` for the CLI; not in the PyPI wheels or release binaries) also resolves other CSS families, including generic ones such as `sans-serif`, from the system fonts via fontdb, scanned once per process on first use. Without registered fonts and without `system-fonts`, rendering fails with a "no fonts to draw text with" error instead of drawing a chart without text.
 - Image output parses CSS colors, font sizes, font weights, and `font-family`.
-- `--perf` reports render, layout, setup, draw, encode, copy, write, and total timings. PNG encoding is lossless and can be much slower than JPEG on large charts.
-- PNG output uses the `png` crate (Up filter, zlib-rs deflate level 2); JPEG output uses mozjpeg-rs in its libjpeg-turbo-compatible mode. Set `PJSEKAI_SCORES_PROFILE=1` to log per-render phase timings.
+- `--perf` reports render, layout, setup, draw, encode, copy, write, and total timings. PNG encoding is lossless and deflates on all cores; JPEG encoding runs on one thread and takes longer on large charts.
+- PNG output uses the Up filter and zlib-rs deflate level 2, deflated in parallel bands (the bytes do not depend on the machine or the thread count); JPEG output uses mozjpeg-rs in its libjpeg-turbo-compatible mode. Set `PJSEKAI_SCORES_PROFILE=1` to log per-render phase timings.
+- Image rendering runs on one thread pool (rayon) shared by every render in the process; `RAYON_NUM_THREADS` sizes it (default: all cores). A process forked after rendering gets a pool of its own on its first render; do not fork while a render is running.
 - `Drawing.raster()` renders directly into a read-only native N32 buffer. It is intended for in-process consumers that can compose the pixels without an intermediate PNG encode/decode cycle.
 - All `#[pyclass]` types are `Send + Sync` (no `Rc`/`RefCell`), satisfying Python 3.13t / 3.14t free-threaded requirements.
 - The default CSS theme is embedded at compile time via `include_str!` — no runtime file lookup required. To use another theme from `css/`, pass it as a custom stylesheet (CLI `--css`, Python `style_sheet=`); it is appended after the default theme.
