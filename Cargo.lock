@@ -445,6 +445,8 @@ name = "pjsekai-scores-rs"
 version = "0.6.0"
 dependencies = [
  "clap",
+ "crc32fast",
+ "flate2",
  "fontdb",
  "mozjpeg-rs",
  "num",
@@ -452,6 +454,7 @@ dependencies = [
  "pyo3",
  "regex",
  "serde_json",
+ "simd-adler32",
  "skrifa",
  "tiny-skia",
  "wasm-bindgen",
