@@ -1175,7 +1175,7 @@ fn run_blits(dst: &mut PixmapMut<'_>, blits: &[TranslatedBlit<'_>]) {
             }
         }
     };
-    let threads = super::worker_threads().min((pixels / (128 * 1024)).max(1));
+    let threads = super::worker_threads().min((pixels / BAND_MIN_PIXELS).max(1));
     if threads <= 1 {
         band_rows(rows, y0);
         return;
