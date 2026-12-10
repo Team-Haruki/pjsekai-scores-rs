@@ -227,8 +227,22 @@ impl Drawing {
         let mut total_width: f64 = 0.0;
         let mut max_height: f64 = 0.0;
 
+        // Rendering reads the notes while the score's time caches fill, so it
+        // works on one copy of them for the whole page.
+        let active = score.active_notes.clone();
+        let notes_snapshot: Vec<NoteData> = score.notes.clone();
+        let mut slide_chains = vec![None; notes_snapshot.len()];
         for (start, stop) in &segments {
-            let (svg_content, w, h) = self.render_sentence(score, lyric, *start, *stop);
+            slide_chains.fill(None);
+            let (svg_content, w, h) = self.render_sentence(
+                score,
+                lyric,
+                *start,
+                *stop,
+                &active,
+                &notes_snapshot,
+                &mut slide_chains,
+            );
             total_width += w;
             if h > max_height {
                 max_height = h;
@@ -594,12 +608,18 @@ impl Drawing {
     }
 
     /// Render a single segment (sentence) of the chart
+    /// `slide_chains` caches, by head note, whether a slide chain shows in this
+    /// sentence; the caller clears it for every sentence.
+    #[allow(clippy::too_many_arguments)]
     fn render_sentence(
         &self,
         score: &mut Score,
         lyric: Option<&Lyric>,
         bar_start: i32,
         bar_stop: i32,
+        active: &[NoteIdx],
+        notes_snapshot: &[NoteData],
+        slide_chains: &mut [Option<bool>],
     ) -> (String, f64, f64) {
         let cfg = &self.config;
         let bar_start_f = Fraction::from_integer(bar_start as i64);
@@ -616,18 +636,15 @@ impl Drawing {
         let mut speed_lines = String::new();
 
         // Process notes
-        let active = score.active_notes.clone();
-        let notes_snapshot: Vec<NoteData> = score.notes.clone();
-
         for (idx_in_active, &note_idx) in active.iter().enumerate() {
             let note = &notes_snapshot[note_idx];
-            if !sentence_note_visible(note, &notes_snapshot, bar_start_f, bar_stop_f) {
+            if !sentence_note_visible(note, notes_snapshot, bar_start_f, bar_stop_f, slide_chains) {
                 continue;
             }
 
             self.write_sentence_tick(
                 score,
-                &notes_snapshot,
+                notes_snapshot,
                 &active[idx_in_active..],
                 note_idx,
                 bar_stop_f,
@@ -636,7 +653,7 @@ impl Drawing {
 
             self.write_sentence_note(
                 score,
-                &notes_snapshot,
+                notes_snapshot,
                 note_idx,
                 bar_stop_f,
                 &mut slide_paths,
@@ -1590,12 +1607,19 @@ fn sentence_note_visible(
     arena: &[NoteData],
     bar_start: Fraction,
     bar_stop: Fraction,
+    slide_chains: &mut [Option<bool>],
 ) -> bool {
     if !note.is_slide() {
         return bar_in_sentence(note.bar(), bar_start, bar_stop);
     }
-    note.as_slide()
-        .is_some_and(|slide| slide_chain_visible(slide.head_idx, arena, bar_start, bar_stop))
+    // Every note of a chain asks about the whole chain: walk it once.
+    note.as_slide().is_some_and(|slide| {
+        let visible = || slide_chain_visible(slide.head_idx, arena, bar_start, bar_stop);
+        match slide_chains.get_mut(slide.head_idx) {
+            Some(cached) => *cached.get_or_insert_with(visible),
+            None => visible(),
+        }
+    })
 }
 
 fn slide_chain_visible(
