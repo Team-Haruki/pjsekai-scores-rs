@@ -1,12 +1,52 @@
 use num::rational::Ratio;
 use num::{One, Signed, Zero};
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// A rational number type for bar positions, matching Python's `fractions.Fraction`.
 /// Uses i64 internally which is sufficient for all bar/beat calculations.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// The ratio is always in lowest terms with a positive denominator (every
+/// constructor and operator of `Ratio` used here reduces), so equality and
+/// hashing look at the two integers and ordering is one cross-multiplication.
+/// `Ratio`'s own `Ord` and `Hash` allow for unreduced values with a loop of
+/// divisions each, which showed up in parsing and rendering profiles.
+#[derive(Clone, Copy)]
 pub struct Fraction(Ratio<i64>);
+
+impl PartialEq for Fraction {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.numer() == other.0.numer() && self.0.denom() == other.0.denom()
+    }
+}
+
+impl Eq for Fraction {}
+
+impl Ord for Fraction {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.0.denom() == other.0.denom() {
+            return self.0.numer().cmp(other.0.numer());
+        }
+        let left = i128::from(*self.0.numer()) * i128::from(*other.0.denom());
+        let right = i128::from(*other.0.numer()) * i128::from(*self.0.denom());
+        left.cmp(&right)
+    }
+}
+
+impl PartialOrd for Fraction {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for Fraction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.numer().hash(state);
+        self.0.denom().hash(state);
+    }
+}
 
 impl Fraction {
     pub fn new(numer: i64, denom: i64) -> Self {
@@ -234,6 +274,51 @@ impl Sub<i64> for Fraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ordering_equality_and_hash_match_ratio() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let values: Vec<(i64, i64)> = vec![
+            (0, 1),
+            (1, 2),
+            (2, 4),
+            (-1, 2),
+            (1, -2),
+            (7, 3),
+            (-7, 3),
+            (14, 6),
+            (1, 3),
+            (i64::MAX, 2),
+            (i64::MIN + 1, 3),
+            (i64::MAX - 1, i64::MAX),
+            (3, 1),
+            (-3, 1),
+        ];
+        let hash = |value: &Fraction| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        for &(an, ad) in &values {
+            for &(bn, bd) in &values {
+                let (a, b) = (Fraction::new(an, ad), Fraction::new(bn, bd));
+                let (ra, rb) = (Ratio::new(an, ad), Ratio::new(bn, bd));
+                assert_eq!(a.cmp(&b), ra.cmp(&rb), "{an}/{ad} vs {bn}/{bd}");
+                assert_eq!(a == b, ra == rb, "{an}/{ad} vs {bn}/{bd}");
+                if a == b {
+                    assert_eq!(hash(&a), hash(&b), "{an}/{ad} vs {bn}/{bd}");
+                }
+            }
+        }
+        // Results of arithmetic are reduced as well.
+        let sum = Fraction::new(1, 6) + Fraction::new(1, 3);
+        assert_eq!(sum, Fraction::new(1, 2));
+        assert_eq!(hash(&sum), hash(&Fraction::new(2, 4)));
+        assert_eq!(Fraction::from_f64(0.5), Fraction::new(1, 2));
+        assert_eq!(Fraction::new(-3, 4).abs(), Fraction::new(3, 4));
+        assert_eq!(-Fraction::new(3, 4), Fraction::new(3, -4));
+    }
 
     #[test]
     fn test_display() {
