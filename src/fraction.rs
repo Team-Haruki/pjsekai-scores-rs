@@ -8,11 +8,15 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 /// A rational number type for bar positions, matching Python's `fractions.Fraction`.
 /// Uses i64 internally which is sufficient for all bar/beat calculations.
 ///
-/// The ratio is always in lowest terms with a positive denominator (every
-/// constructor and operator of `Ratio` used here reduces), so equality and
-/// hashing look at the two integers and ordering is one cross-multiplication.
-/// `Ratio`'s own `Ord` and `Hash` allow for unreduced values with a loop of
-/// divisions each, which showed up in parsing and rendering profiles.
+/// The ratio is always in lowest terms (every constructor and operator of
+/// `Ratio` used here reduces), so equality and hashing look at the two
+/// integers and ordering is one cross-multiplication. `Ratio`'s own `Ord` and
+/// `Hash` allow for unreduced values with a loop of divisions each, which
+/// showed up in parsing and rendering profiles.
+///
+/// The denominator is positive, with one exception: `i64::MIN` cannot change
+/// sign, so a release build stores `1 / i64::MIN` as `-1 / i64::MIN` (a debug
+/// build panics on the overflow). Ordering allows for that sign.
 #[derive(Clone, Copy)]
 pub struct Fraction(Ratio<i64>);
 
@@ -26,12 +30,23 @@ impl Eq for Fraction {}
 
 impl Ord for Fraction {
     fn cmp(&self, other: &Self) -> Ordering {
-        if self.0.denom() == other.0.denom() {
+        let (denom, other_denom) = (*self.0.denom(), *other.0.denom());
+        if denom == other_denom && denom > 0 {
             return self.0.numer().cmp(other.0.numer());
         }
-        let left = i128::from(*self.0.numer()) * i128::from(*other.0.denom());
-        let right = i128::from(*other.0.numer()) * i128::from(*self.0.denom());
-        left.cmp(&right)
+        // The terms with a positive denominator; `i128` holds them and their
+        // products whatever the `i64`s are.
+        let terms = |numer: i64, denom: i64| {
+            let (numer, denom) = (i128::from(numer), i128::from(denom));
+            if denom < 0 {
+                (-numer, -denom)
+            } else {
+                (numer, denom)
+            }
+        };
+        let (numer, denom) = terms(*self.0.numer(), denom);
+        let (other_numer, other_denom) = terms(*other.0.numer(), other_denom);
+        (numer * other_denom).cmp(&(other_numer * denom))
     }
 }
 
@@ -274,6 +289,23 @@ impl Sub<i64> for Fraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ordering_allows_for_the_denominator_that_cannot_change_sign() {
+        // What a release build stores for `Fraction::new(1, i64::MIN)`: 2^-63.
+        let tiny = Fraction(Ratio::new_raw(-1, i64::MIN));
+        let zero = Fraction::zero();
+        let above = Fraction::new(1, i64::MAX);
+        assert_eq!(tiny.cmp(&zero), Ordering::Greater);
+        assert_eq!(zero.cmp(&tiny), Ordering::Less);
+        assert_eq!(tiny.cmp(&above), Ordering::Less);
+        assert_eq!(above.cmp(&tiny), Ordering::Greater);
+        assert_eq!(tiny.cmp(&tiny), Ordering::Equal);
+        assert_eq!(
+            tiny.cmp(&Fraction(Ratio::new_raw(-3, i64::MIN))),
+            Ordering::Less
+        );
+    }
 
     #[test]
     fn test_ordering_equality_and_hash_match_ratio() {
