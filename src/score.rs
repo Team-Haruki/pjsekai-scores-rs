@@ -190,9 +190,8 @@ impl Score {
             }
             let indexes = note_indexes
                 .get(&self.notes[note_idx].bar())
-                .cloned()
-                .unwrap_or_default();
-            self.link_directional_taps(note_idx, &indexes, note_deleted);
+                .map_or(&[][..], Vec::as_slice);
+            self.link_directional_taps(note_idx, indexes, note_deleted);
         }
     }
 
@@ -228,10 +227,9 @@ impl Score {
             self.initialize_slide_head(slide_idx);
             let indexes = note_indexes
                 .get(&self.notes[slide_idx].bar())
-                .cloned()
-                .unwrap_or_default();
-            self.link_slide_taps(slide_idx, &indexes, note_deleted);
-            self.link_slide_directionals(slide_idx, &indexes, note_deleted);
+                .map_or(&[][..], Vec::as_slice);
+            self.link_slide_taps(slide_idx, indexes, note_deleted);
+            self.link_slide_directionals(slide_idx, indexes, note_deleted);
             self.link_next_slide(slide_idx, note_deleted);
         }
     }
