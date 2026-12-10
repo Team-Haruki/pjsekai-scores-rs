@@ -557,6 +557,76 @@ impl<'a> DirectRenderer<'a> {
         layout: &Layout,
     ) -> Result<(), SkiaDirectError> {
         let cfg = &self.drawing.config;
+        let notes_snapshot = score.notes.clone();
+        let render_index = RenderIndex::new(&score.active_notes, &notes_snapshot);
+        let mut x_offset = 0.0;
+        if should_render_segments_parallel(layout) {
+            // The page chrome is drawn on this thread while the workers render
+            // the segments; the segments are composited over it afterwards.
+            let score: &Score = score;
+            let segment_rasters = self.render_segment_rasters(
+                score,
+                lyric,
+                layout,
+                &notes_snapshot,
+                &render_index,
+                || self.draw_page_chrome(canvas, score, layout),
+            )?;
+            let mut images = Vec::with_capacity(segment_rasters.len());
+            for (segment, raster) in layout.segments.iter().zip(&segment_rasters) {
+                let x = x_offset + cfg.lane_padding as f64;
+                let y = layout.max_height - segment.height + cfg.time_padding as f64;
+                images.push(ClippedImage {
+                    image: &raster.image,
+                    dst: rect(x, y, raster.width as f64, raster.height as f64),
+                    clip: Rect::from_xywh(
+                        as_f32(x),
+                        as_f32(y),
+                        as_f32(segment.width),
+                        as_f32(segment.height),
+                    ),
+                    opaque: raster.opaque,
+                });
+                x_offset += segment.width;
+            }
+            canvas.draw_images_clipped(&images);
+        } else {
+            self.draw_page_chrome(canvas, score, layout)?;
+            for segment in &layout.segments {
+                let y_offset = layout.max_height - segment.height + cfg.time_padding as f64;
+                canvas.save();
+                canvas.clip_rect(Rect::from_xywh(
+                    as_f32(x_offset + cfg.lane_padding as f64),
+                    as_f32(y_offset),
+                    as_f32(segment.width),
+                    as_f32(segment.height),
+                ));
+                canvas.translate((as_f32(x_offset + cfg.lane_padding as f64), as_f32(y_offset)));
+                self.draw_segment(
+                    canvas,
+                    score,
+                    lyric,
+                    segment,
+                    &notes_snapshot,
+                    &render_index,
+                );
+                canvas.restore();
+                x_offset += segment.width;
+            }
+        }
+        debug_assert!((x_offset - layout.total_width).abs() < 0.001);
+        Ok(())
+    }
+
+    /// Everything on the page but the segments: background, meta area, jacket,
+    /// title and subtitle.
+    fn draw_page_chrome(
+        &self,
+        canvas: &mut Canvas<'_>,
+        score: &Score,
+        layout: &Layout,
+    ) -> Result<(), SkiaDirectError> {
+        let cfg = &self.drawing.config;
         canvas.clear(self.color("background", RGBA::WHITE).to_color());
 
         self.draw_rect(
@@ -648,63 +718,11 @@ impl<'a> DirectRenderer<'a> {
             TextDefaults::new(RGBA::BLACK, 48.0, 700),
             TextAnchor::Start,
         );
-
-        let notes_snapshot = score.notes.clone();
-        let render_index = RenderIndex::new(&score.active_notes, &notes_snapshot);
-        let mut x_offset = 0.0;
-        if should_render_segments_parallel(layout) {
-            let segment_rasters = self.render_segment_rasters(
-                &*score,
-                lyric,
-                layout,
-                &notes_snapshot,
-                &render_index,
-            )?;
-            let mut images = Vec::with_capacity(segment_rasters.len());
-            for (segment, raster) in layout.segments.iter().zip(&segment_rasters) {
-                let x = x_offset + cfg.lane_padding as f64;
-                let y = layout.max_height - segment.height + cfg.time_padding as f64;
-                images.push(ClippedImage {
-                    image: &raster.image,
-                    dst: rect(x, y, raster.width as f64, raster.height as f64),
-                    clip: Rect::from_xywh(
-                        as_f32(x),
-                        as_f32(y),
-                        as_f32(segment.width),
-                        as_f32(segment.height),
-                    ),
-                    opaque: raster.opaque,
-                });
-                x_offset += segment.width;
-            }
-            canvas.draw_images_clipped(&images);
-        } else {
-            for segment in &layout.segments {
-                let y_offset = layout.max_height - segment.height + cfg.time_padding as f64;
-                canvas.save();
-                canvas.clip_rect(Rect::from_xywh(
-                    as_f32(x_offset + cfg.lane_padding as f64),
-                    as_f32(y_offset),
-                    as_f32(segment.width),
-                    as_f32(segment.height),
-                ));
-                canvas.translate((as_f32(x_offset + cfg.lane_padding as f64), as_f32(y_offset)));
-                self.draw_segment(
-                    canvas,
-                    score,
-                    lyric,
-                    segment,
-                    &notes_snapshot,
-                    &render_index,
-                );
-                canvas.restore();
-                x_offset += segment.width;
-            }
-        }
-        debug_assert!((x_offset - layout.total_width).abs() < 0.001);
         Ok(())
     }
 
+    /// Renders every segment on worker threads; `while_rendering` runs on the
+    /// calling thread in the meantime.
     fn render_segment_rasters(
         &self,
         score: &Score,
@@ -712,8 +730,10 @@ impl<'a> DirectRenderer<'a> {
         layout: &Layout,
         notes_snapshot: &[NoteData],
         render_index: &RenderIndex,
+        while_rendering: impl FnOnce() -> Result<(), SkiaDirectError>,
     ) -> Result<Vec<SegmentRaster>, SkiaDirectError> {
         if layout.segments.is_empty() {
+            while_rendering()?;
             return Ok(Vec::new());
         }
 
@@ -755,6 +775,7 @@ impl<'a> DirectRenderer<'a> {
                     })
                 })
                 .collect();
+            let while_rendering = while_rendering();
             let mut rasters = Vec::new();
             rasters.resize_with(layout.segments.len(), || None);
             for handle in handles {
@@ -762,6 +783,7 @@ impl<'a> DirectRenderer<'a> {
                     rasters[idx] = Some(raster);
                 }
             }
+            while_rendering?;
             rasters
                 .into_iter()
                 .map(|raster| raster.ok_or(SkiaDirectError::Surface))
