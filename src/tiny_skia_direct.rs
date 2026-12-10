@@ -2528,8 +2528,10 @@ fn render_pool() -> Result<Arc<rayon::ThreadPool>, SkiaDirectError> {
             .map_err(|_| SkiaDirectError::RenderWorker)?,
     );
     if let Some((_, inherited)) = pool.replace((process, Arc::clone(&threads))) {
-        // Left over from the parent of a fork: it has no threads to shut down here.
-        std::mem::forget(inherited);
+        // Left over from the parent of a fork, and never dropped: it has no
+        // threads to shut down here, and a shutdown would take locks that the
+        // parent's threads may have held when the process was forked.
+        let _inherited = std::mem::ManuallyDrop::new(inherited);
     }
     Ok(threads)
 }
