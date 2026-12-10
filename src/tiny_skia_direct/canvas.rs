@@ -25,6 +25,18 @@ use tiny_skia::{
 /// A decoded, premultiplied RGBA image.
 pub(super) type Image = Arc<Pixmap>;
 
+/// One image of `Canvas::draw_images_clipped`.
+pub(super) struct ClippedImage<'a> {
+    pub(super) image: &'a Pixmap,
+    /// Destination rect in local space; the image is not scaled when it has the
+    /// image's size.
+    pub(super) dst: Rect,
+    /// Clip rect in local space.
+    pub(super) clip: Rect,
+    /// Every pixel of `image` is opaque.
+    pub(super) opaque: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Rect {
     left: f32,
@@ -763,6 +775,63 @@ impl<'a> Canvas<'a> {
 
     /// `drawImageRect` with bilinear sampling, an anti-aliased destination rect and
     /// the "fast" src-rect constraint (samples may come from outside `src`).
+    /// Draws each image at `dst` clipped to `clip` (both in local space), in order:
+    /// the same pixels as `save(); clip_rect(clip); draw_image_rect(image, None, dst);
+    /// restore()` per image. Unscaled draws under a scale-translate transform (the
+    /// page composite) are blitted together in one pass of parallel row bands.
+    pub(super) fn draw_images_clipped(&mut self, images: &[ClippedImage<'_>]) {
+        let ts = self.state.transform;
+        let (dw, dh) = (self.pixmap.width() as i64, self.pixmap.height() as i64);
+        let mut blits: Vec<TranslatedBlit<'_>> = Vec::with_capacity(images.len());
+        for item in images {
+            let image = item.image;
+            let unscaled = item.dst.width() == image.width() as f32
+                && item.dst.height() == image.height() as f32
+                && ts.sx == 1.0
+                && ts.sy == 1.0;
+            if !(unscaled && is_scale_translate(&ts) && self.state.clip.path_mask.is_none()) {
+                run_blits(&mut self.pixmap, &blits);
+                blits.clear();
+                self.save();
+                self.clip_rect(item.clip);
+                self.draw_image_rect(image, None, item.dst);
+                self.restore();
+                continue;
+            }
+            if self.clip_is_empty() || item.dst.is_empty() {
+                continue;
+            }
+            let mut device = item.dst.map(&ts).intersect(&item.clip.map(&ts));
+            if let Some(clip) = self.state.clip.rect {
+                device = device.intersect(&clip);
+            }
+            if device.is_empty() {
+                continue;
+            }
+            // `draw_image_rect`'s image-to-device matrix for an unscaled image.
+            let image_to_device = ts.pre_concat(Transform::from_row(
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                item.dst.left,
+                item.dst.top,
+            ));
+            if let Some(blit) = TranslatedBlit::new(
+                dw,
+                dh,
+                image,
+                image_to_device.tx,
+                image_to_device.ty,
+                device,
+                item.opaque,
+            ) {
+                blits.push(blit);
+            }
+        }
+        run_blits(&mut self.pixmap, &blits);
+    }
+
     pub(super) fn draw_image_rect(&mut self, image: &Pixmap, src: Option<Rect>, dst: Rect) {
         if self.clip_is_empty() || dst.is_empty() {
             return;
@@ -1023,73 +1092,63 @@ fn round_rect_path(rect: Rect, rx: f32, ry: f32) -> Option<Path> {
 /// Source-over draw of `image` translated by a (possibly fractional) device offset,
 /// bilinearly resampled with clamped edges, covering `device` with anti-aliased
 /// edges. Equivalent to a bilinear image shader under a translate-only matrix.
-///
-/// This is the page composite of the segment rasters (~14 Mpx on a large chart),
-/// so rows are processed in parallel bands and the common case (integer x offset,
-/// opaque source, fully covered pixel) is a vectorizable two-row lerp.
 fn blit_translated(dst: &mut PixmapMut<'_>, image: &Pixmap, tx: f32, ty: f32, device: Rect) {
     let (dw, dh) = (dst.width() as i64, dst.height() as i64);
-    let (sw, sh) = (image.width() as i64, image.height() as i64);
-    if sw == 0 || sh == 0 {
-        return;
+    if let Some(blit) = TranslatedBlit::new(dw, dh, image, tx, ty, device, false) {
+        run_blits(dst, &[blit]);
     }
-    let x0 = (device.left.floor() as i64).max(0);
-    let x1 = (device.right.ceil() as i64).min(dw);
-    let y0 = (device.top.floor() as i64).max(0);
-    let y1 = (device.bottom.ceil() as i64).min(dh);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
+}
 
-    // Pixel centres map to source coordinate (px - tx); bilinear taps sit at
-    // floor(u) and floor(u) + 1 with a weight that is constant for the whole draw.
-    let ox = f64::from(-tx).floor();
-    let oy = f64::from(-ty).floor();
-    let blit = TranslatedBlit {
-        src: image.data(),
-        sw,
-        sh,
-        x0,
-        x1,
-        ox: ox as i64,
-        oy: oy as i64,
-        wx: ((f64::from(-tx) - ox) * 256.0).round() as u32,
-        wy: ((f64::from(-ty) - oy) * 256.0).round() as u32,
-        col_cov: (x0..x1)
-            .map(|x| span_coverage(x, device.left, device.right))
-            .collect(),
-        device,
+/// Runs translated blits in draw order over one set of parallel row bands.
+///
+/// This is the page composite of the segment rasters (~14 Mpx on a large chart):
+/// all of them share one thread scope, and the common case (integer x offset,
+/// opaque source, fully covered pixel) is a vectorizable two-row lerp.
+fn run_blits(dst: &mut PixmapMut<'_>, blits: &[TranslatedBlit<'_>]) {
+    let Some(y0) = blits.iter().map(|b| b.y0).min() else {
+        return;
     };
-
-    let row_bytes = dw as usize * 4;
+    let y1 = blits.iter().map(|b| b.y1).max().unwrap_or(y0);
+    let row_bytes = dst.width() as usize * 4;
     let rows = &mut dst.data_mut()[y0 as usize * row_bytes..y1 as usize * row_bytes];
-    let pixels = ((x1 - x0) * (y1 - y0)) as usize;
+    let pixels: usize = blits
+        .iter()
+        .map(|b| ((b.x1 - b.x0) * (b.y1 - b.y0)) as usize)
+        .sum();
+    let band_rows = |chunk: &mut [u8], first: i64| {
+        for (i, row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let y = first + i as i64;
+            for blit in blits {
+                if blit.y0 <= y && y < blit.y1 {
+                    blit.row(row, y);
+                }
+            }
+        }
+    };
     let threads = super::worker_threads().min((pixels / (128 * 1024)).max(1));
     if threads <= 1 {
-        for (i, row) in rows.chunks_exact_mut(row_bytes).enumerate() {
-            blit.row(row, y0 + i as i64);
-        }
+        band_rows(rows, y0);
         return;
     }
     let band = ((y1 - y0) as usize).div_ceil(threads);
     std::thread::scope(|scope| {
         for (b, chunk) in rows.chunks_mut(band * row_bytes).enumerate() {
-            let blit = &blit;
-            scope.spawn(move || {
-                for (i, row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-                    blit.row(row, y0 + (b * band + i) as i64);
-                }
-            });
+            let band_rows = &band_rows;
+            scope.spawn(move || band_rows(chunk, y0 + (b * band) as i64));
         }
     });
 }
 
 struct TranslatedBlit<'a> {
     src: &'a [u8],
+    /// Every source pixel is opaque (known up front), so rows need no alpha scan.
+    src_opaque: bool,
     sw: i64,
     sh: i64,
     x0: i64,
     x1: i64,
+    y0: i64,
+    y1: i64,
     ox: i64,
     oy: i64,
     wx: u32,
@@ -1098,7 +1157,53 @@ struct TranslatedBlit<'a> {
     device: Rect,
 }
 
-impl TranslatedBlit<'_> {
+impl<'a> TranslatedBlit<'a> {
+    /// `None` when nothing of `device` lies inside a `dw` x `dh` destination.
+    fn new(
+        dw: i64,
+        dh: i64,
+        image: &'a Pixmap,
+        tx: f32,
+        ty: f32,
+        device: Rect,
+        src_opaque: bool,
+    ) -> Option<Self> {
+        let (sw, sh) = (image.width() as i64, image.height() as i64);
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let x0 = (device.left.floor() as i64).max(0);
+        let x1 = (device.right.ceil() as i64).min(dw);
+        let y0 = (device.top.floor() as i64).max(0);
+        let y1 = (device.bottom.ceil() as i64).min(dh);
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+
+        // Pixel centres map to source coordinate (px - tx); bilinear taps sit at
+        // floor(u) and floor(u) + 1 with a weight that is constant for the whole draw.
+        let ox = f64::from(-tx).floor();
+        let oy = f64::from(-ty).floor();
+        Some(Self {
+            src: image.data(),
+            src_opaque,
+            sw,
+            sh,
+            x0,
+            x1,
+            y0,
+            y1,
+            ox: ox as i64,
+            oy: oy as i64,
+            wx: ((f64::from(-tx) - ox) * 256.0).round() as u32,
+            wy: ((f64::from(-ty) - oy) * 256.0).round() as u32,
+            col_cov: (x0..x1)
+                .map(|x| span_coverage(x, device.left, device.right))
+                .collect(),
+            device,
+        })
+    }
+
     fn src_row(&self, y: i64) -> &[u8] {
         let y = y.clamp(0, self.sh - 1) as usize;
         let stride = self.sw as usize * 4;
@@ -1153,7 +1258,7 @@ impl TranslatedBlit<'_> {
                 .iter()
                 .all(|p| p[3] == 255)
         };
-        if opaque(r0) && (wy == 0 || opaque(r1)) {
+        if self.src_opaque || (opaque(r0) && (wy == 0 || opaque(r1))) {
             filter_taps(out, r0, r1, s0, wx, wy);
             return;
         }

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tiny_skia::{Color, PathBuilder, Pixmap, PixmapMut};
 
-use self::canvas::{Canvas, Image, Paint, PaintStyle, Rect};
+use self::canvas::{Canvas, ClippedImage, Image, Paint, PaintStyle, Rect};
 use self::text::{Font, FontStyle, Typeface, Unichar};
 
 use crate::drawing::{CoverObject, Drawing, DrawingConfig};
@@ -660,18 +660,24 @@ impl<'a> DirectRenderer<'a> {
                 &notes_snapshot,
                 &render_index,
             )?;
+            let mut images = Vec::with_capacity(segment_rasters.len());
             for (segment, raster) in layout.segments.iter().zip(&segment_rasters) {
-                let y_offset = layout.max_height - segment.height + cfg.time_padding as f64;
-                draw_segment_image(
-                    canvas,
-                    raster,
-                    x_offset + cfg.lane_padding as f64,
-                    y_offset,
-                    segment.width,
-                    segment.height,
-                )?;
+                let x = x_offset + cfg.lane_padding as f64;
+                let y = layout.max_height - segment.height + cfg.time_padding as f64;
+                images.push(ClippedImage {
+                    image: &raster.image,
+                    dst: rect(x, y, raster.width as f64, raster.height as f64),
+                    clip: Rect::from_xywh(
+                        as_f32(x),
+                        as_f32(y),
+                        as_f32(segment.width),
+                        as_f32(segment.height),
+                    ),
+                    opaque: raster.opaque,
+                });
                 x_offset += segment.width;
             }
+            canvas.draw_images_clipped(&images);
         } else {
             for segment in &layout.segments {
                 let y_offset = layout.max_height - segment.height + cfg.time_padding as f64;
@@ -789,10 +795,17 @@ impl<'a> DirectRenderer<'a> {
             render_index,
         );
 
+        let opaque = surface
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 255);
         Ok(SegmentRaster {
             width,
             height,
             image: Arc::new(surface),
+            opaque,
         })
     }
 
@@ -2009,6 +2022,8 @@ struct SegmentRaster {
     width: i32,
     height: i32,
     image: Image,
+    /// Every pixel is opaque (the usual case: the background fills the segment).
+    opaque: bool,
 }
 
 struct RenderIndex {
@@ -2495,33 +2510,6 @@ fn segment_score(source: &Score) -> Score {
         time_cache: HashMap::new(),
         time_f64_cache: HashMap::new(),
     }
-}
-
-fn draw_segment_image(
-    canvas: &mut Canvas<'_>,
-    raster: &SegmentRaster,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-) -> Result<(), SkiaDirectError> {
-    canvas.save();
-    canvas.clip_rect(Rect::from_xywh(
-        as_f32(x),
-        as_f32(y),
-        as_f32(width),
-        as_f32(height),
-    ));
-    draw_image(
-        canvas,
-        &raster.image,
-        x,
-        y,
-        raster.width as f64,
-        raster.height as f64,
-    );
-    canvas.restore();
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
