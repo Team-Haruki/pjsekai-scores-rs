@@ -56,7 +56,7 @@
     font-weight: 700;
     font-family: Avenir, sans-serif;
     fill: #0097a7;
-    text-anchor: end;
+    text-anchor: start;
 }
 
 .speed-line-condensed {

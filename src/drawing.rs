@@ -1739,10 +1739,11 @@ pub(crate) fn event_label(event: &Event) -> String {
     parts.join(", ")
 }
 
-/// Baseline of the combo number for a bar line at `line_y`: right-aligned with
-/// the tick labels, just under the line. The bar number is rotated above it.
-pub(crate) fn combo_label_position(cfg: &DrawingConfig, line_y: f64) -> (f64, f64) {
-    (cfg.lane_padding as f64 - 4.0, line_y + 13.0)
+/// Start of the combo number for a bar line at `line_y`: left-aligned at the
+/// page edge just under the line, away from the right-aligned tick labels.
+/// The bar number is rotated above the line.
+pub(crate) fn combo_label_position(_cfg: &DrawingConfig, line_y: f64) -> (f64, f64) {
+    (2.0, line_y + 13.0)
 }
 
 /// Speed changes at most this many pixels apart form one run, and a run of at

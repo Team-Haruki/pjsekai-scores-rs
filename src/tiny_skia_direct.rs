@@ -1211,7 +1211,7 @@ impl<'a> DirectRenderer<'a> {
                 y,
                 "combo-text",
                 TextDefaults::new(RGBA::rgb(0x00, 0x97, 0xa7), 11.0, 700),
-                TextAnchor::End,
+                TextAnchor::Start,
             );
         }
     }
