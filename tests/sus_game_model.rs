@@ -27,6 +27,24 @@ fn merge_preserves_first_width_and_nonzero_attributes() {
 }
 
 #[test]
+fn active_order_uses_exact_bars_after_float_key_merging() {
+    // 999 + 1/32768 rounds down to 999 in the client's float32 time key.
+    let chart = format!("#99912:0011{}\n#99913:11", "00".repeat(32768 - 2));
+    let score = Score::parse(&chart);
+    assert_eq!(score.active_notes, [1, 0]);
+    assert_eq!(active(&score, 0).bar(), Fraction::from_integer(999));
+    assert_eq!(
+        active(&score, 1).bar(),
+        Fraction::from_integer(999) + Fraction::new(1, 32768)
+    );
+
+    // The same lane still merges by the float key and retains its first width.
+    let score = Score::parse(&format!("{chart}\n#99912:12"));
+    assert_eq!(score.active_notes, [1, 0]);
+    assert_eq!(active(&score, 1).width(), 1);
+}
+
+#[test]
 fn last_channel_wins_before_chaining_and_orphans_are_handled() {
     let chart = include_str!("fixtures/two_slides.sus");
     let score = Score::parse(chart);
@@ -196,6 +214,43 @@ fn invalid_cells_uppercase_lanes_and_non_hex_channels_are_ignored() {
 }
 
 #[test]
+fn bar_lengths_are_bounded_before_timing() {
+    for (input, beats) in [
+        ("3.5", Fraction::new(7, 2)),
+        ("4.000", Fraction::from_integer(4)),
+        ("0.25", Fraction::new(1, 4)),
+        ("0.0009765625", Fraction::new(1, 1024)),
+        ("0.0009", Fraction::from_integer(4)),
+        ("1024", Fraction::from_integer(1024)),
+        ("1025", Fraction::from_integer(4)),
+        ("1e300", Fraction::from_integer(4)),
+        ("1e-300", Fraction::from_integer(4)),
+    ] {
+        let mut score = Score::parse(&format!("#00002:{input}"));
+        assert_eq!(score.get_time(Fraction::one()), beats / 2, "{input}");
+        assert_eq!(score.events[0].bar_length, Some(beats), "{input}");
+    }
+}
+
+#[test]
+fn timeline_uses_fallback_length_and_skips_unrepresentable_positions() {
+    let mut score = Score::parse("#00002:20000000000000000\n#TIL00: \"0'1:1.5\"");
+    assert_eq!(score.events[1].bar, Fraction::new(1, 1920));
+    assert_eq!(score.events[1].speed, Some(1.5));
+    assert_eq!(score.get_time(Fraction::one()), Fraction::from_integer(2));
+
+    // The offset fits, but adding the integer bar would overflow its numerator.
+    let score = Score::parse(
+        r#"#REQUEST "ticks_per_beat 2147483647"
+#00002:1024
+#TIL00: "2147483647'1:1.5, 2147483647'0:2.0""#,
+    );
+    assert_eq!(score.events.len(), 2);
+    assert_eq!(score.events[1].bar, Fraction::from_integer(i32::MAX.into()));
+    assert_eq!(score.events[1].speed, Some(2.0));
+}
+
+#[test]
 fn timeline_ticks_use_the_signature_in_effect_at_each_bar() {
     let mut score = Score::parse(
         r#"#TIL00: "0'192:1.5, 1'120:2.0, 2'120:2.5, 3'144:3.0"
@@ -267,6 +322,32 @@ fn combo_grid_excludes_endpoints_and_counts_through_hidden_nodes() {
 }
 
 #[test]
+fn combo_count_handles_large_json_holds_and_saturates() {
+    for (start, end, expected) in [
+        (0, 2_147_483_648, 4_294_967_297),
+        (0, 4_611_686_018_427_387_905, 9_223_372_036_854_775_811),
+        // At one tick per beat, the hold scores 2 * (end - start) + 1.
+        (0, i64::MAX - 1, u64::MAX - 2),
+        (-1, i64::MAX, u64::MAX),
+        (-2, i64::MAX, u64::MAX),
+    ] {
+        let score = Score::parse_json(&json_hold(start, end)).unwrap();
+        assert_eq!(score.combo_count(), expected, "{start}..{end}");
+    }
+}
+
+fn json_hold(start: i64, end: i64) -> String {
+    serde_json::json!({
+        "ticksPerBeat": 1,
+        "NoteList": [
+            {"id":1,"ticks":start,"laneStart":0,"laneEnd":1,"noteBaseType":2,"nextConnectionId":2},
+            {"id":2,"ticks":end,"laneStart":4,"laneEnd":5,"noteBaseType":1,"previousConnectionId":1}
+        ]
+    })
+    .to_string()
+}
+
+#[test]
 fn guide_style_uses_the_normal_slot_without_consuming_it() {
     let guide = "#000920:12\n#001980:22";
     let chart = format!("{guide}\n#00012:23\n#00052:23");
@@ -288,6 +369,17 @@ fn hidden_skip_does_not_bend_the_path_or_count_as_a_relay() {
     let score = Score::parse(chart);
     assert_eq!(score.combo_count(), 17);
     assert_eq!(svg(chart), svg("#000320:12\n#002380:22"));
+}
+
+#[test]
+fn rebase_sorts_active_indices_after_negative_bpm_reverses_time() {
+    let mut score = Score::parse("#00012:11\n#00113:11");
+    let result = Rebase::from_json(r#"{"events":[{"bar":4,"bpm":-120}]}"#)
+        .unwrap()
+        .apply(&mut score);
+    assert_eq!(result.active_notes, [1, 0]);
+    assert_eq!(active(&result, 0).bar(), Fraction::from_integer(3));
+    assert_eq!(active(&result, 1).bar(), Fraction::from_integer(4));
 }
 
 #[test]
@@ -316,5 +408,8 @@ fn wasm_counts_use_the_linked_score() {
     let score =
         pjsekai_scores_rs::wasm::WasmScore::from_sus(include_str!("fixtures/two_slides.sus"));
     assert_eq!(score.note_count(), 3);
-    assert_eq!(score.combo_count(), 10);
+    assert_eq!(score.combo_count(), 10.0);
+    let score =
+        pjsekai_scores_rs::wasm::WasmScore::from_json(&json_hold(0, 2_147_483_648)).unwrap();
+    assert_eq!(score.combo_count(), 4_294_967_297.0);
 }

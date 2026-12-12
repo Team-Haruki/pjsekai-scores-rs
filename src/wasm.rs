@@ -50,10 +50,11 @@ impl WasmScore {
         self.inner.active_notes.len() as u32
     }
 
-    /// Judgeable notes, including automatic hold ticks.
+    /// Judgeable notes, including automatic hold ticks. The JavaScript number
+    /// is exact through 2^53 and may round larger counts.
     #[wasm_bindgen(getter, js_name = comboCount)]
-    pub fn combo_count(&self) -> u32 {
-        self.inner.combo_count() as u32
+    pub fn combo_count(&self) -> f64 {
+        self.inner.combo_count() as f64
     }
 
     #[wasm_bindgen(getter, js_name = eventCount)]

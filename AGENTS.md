@@ -118,9 +118,10 @@ Notes are stored in `Vec<NoteData>` on `Score`. Cross-references (slide head/tai
 ### SUS notes and counts
 - Slide and guide channel IDs accept one hexadecimal digit (`0-9a-fA-F`). The client parses the long-note number with `Int32.Parse(s, NumberStyles.HexNumber)` (style 515). Lane and width letters stay lowercase. Dropping channels beyond `f`, such as the `G` and `H` guides in 0783 master, is inferred from the hex parser's range. The client's handling of those lines has not been observed.
 - `Score::init_notes` stably orders cells by the client's float32 bar-position key. Merge by time and lane in file order, separately for normal notes and guides. Keep the first width and skip flag. A later explicit channel replaces the earlier one, including channel zero.
-- Link the merged cells once. A normal relay without a head is dropped and an unmatched end stands alone. Relay critical comes from the head. Guide styling can inherit critical and ease at the same position without consuming the normal note.
+- Link the merged cells once. A normal relay without a head is dropped and an unmatched end stands alone. Relay critical comes from the head. Guide styling can inherit critical and ease at the same position without consuming the normal note. After linking, stably sort only `active_notes` by exact `Fraction` bar because distinct bars can share a float32 key.
 - Tap codes 3 and 4 mean skip and skill. Directional codes 2 and 5/6 set ease-in and ease-out. Keep the deprecated variant names importable. Dispatch skill and `1f` fever cells before validating note bounds. Resolve TIL ticks using the bar length in effect after reading all signatures.
 - Rendering and `Score::combo_count()` share the linked arena. Python `note_count()` and wasm `noteCount` count active objects including guides and hidden nodes. Python `combo_count()` and wasm `comboCount` count judgments plus the internal eighth-bar grid of every completed hold. Never insert those automatic ticks into the rendering list.
+- Compute hold grid bounds in `i128` and saturate the total at `u64::MAX`. Rust returns `u64`, Python returns `int`, and wasm exposes a JavaScript `number` (`f64`, exact through `2^53`).
 - The ignored catalog test reads `<musicId padded to four digits>_01/<musicDifficulty>.txt` for each row of the supplied master and compares against `totalNoteCount`.
 
 ### `.sus` line parsing (line.rs)
@@ -130,7 +131,9 @@ A line whose header is ASCII is split and dispatched by hand (`split_ascii_line`
 Every constructor and operator of `Ratio` that `fraction.rs` uses returns lowest terms with a positive denominator (except the denominator `i64::MIN`, which cannot change sign and which `Ord` allows for), so `Fraction` compares by cross-multiplication in `i128` and hashes and equates the two integers. `Ratio`'s own `Ord`/`Hash` loop over divisions to allow for unreduced values and were a visible share of SVG rendering. Never build a `Fraction` from an unreduced ratio (`Ratio::new_raw`).
 
 ### Rebase and initialization
-Keep `init_notes()`, `init_events()` and `timed_events_cache` public. Custom JSON builds the arena from explicit connection IDs. Rebase copies the linked arena and active indices, retimes every distinct note and attachment position, and calls `init_events()`. Replaying attachments as SUS cells can change the original merge order and lose JSON connections.
+Keep `init_notes()`, `init_events()` and `timed_events_cache` public. `Score::init_notes` normalizes raw SUS cells by merging those at the same time and lane. Never call it on an already linked arena, including one built from custom chart JSON. Replaying those notes can merge distinct objects and lose explicit connections.
+
+Rebase copies the linked arena and active indices, retimes every distinct note and attachment position, stably sorts the indices by the new exact bars and calls `init_events()`. A negative BPM can reverse the order.
 
 ### SVG rendering (drawing.rs)
 

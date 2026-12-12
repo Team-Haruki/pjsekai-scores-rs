@@ -424,13 +424,15 @@ enum ScoreNoteKind {
 }
 
 fn parse_bar_length(bar: i64, data: &str) -> Vec<ParsedItem> {
+    // Bound both beats per bar and its reciprocal (used by TIL). Limiting
+    // decimal precision also keeps the numerator below 2^30, leaving room
+    // for the 60 seconds/minute factor and all 1000 numbered SUS bars.
     let length = data
         .trim_matches('"')
         .parse::<f64>()
         .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(Fraction::from_f64)
-        .filter(|v| *v > Fraction::zero())
+        .filter(|v| (1.0 / 1024.0..=1024.0).contains(v))
+        .map(|v| Fraction::from_f64(v).limit_denominator(1_000_000))
         .unwrap_or_else(|| Fraction::from_integer(4));
     vec![ParsedItem::Event(
         Event::new(Fraction::from_integer(bar)).with_bar_length(length),
@@ -553,6 +555,9 @@ mod tests {
         "#00002:4",
         "#00002:3.5",
         "#00002:4.000",
+        "#00002:0.25",
+        "#00002:1e300",
+        "#00002:20000000000000000",
         "#0011f:112141",
         "#00212:31405100",
         "#0031d:1112",

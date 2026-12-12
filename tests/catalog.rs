@@ -23,7 +23,7 @@ fn catalog_combo_counts() {
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 let actual = Score::parse(&text).combo_count();
-                if actual as u64 == expected {
+                if actual == expected {
                     matched += 1;
                 } else {
                     eprintln!("{} expected {expected}, got {actual}", path.display());

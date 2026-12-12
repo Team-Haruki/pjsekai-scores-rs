@@ -41,8 +41,8 @@ impl Rebase {
         score.meta = source.meta.merge(&self.meta);
         score.events = self.events.clone();
 
-        // Retiming is monotone. Preserve the linked arena, including JSON
-        // connections and SUS attachments whose original file order is lost.
+        // Preserve the linked arena, including JSON connections and SUS
+        // attachments whose original file order is lost.
         let mut notes = source.notes.clone();
         let mut bars = std::collections::HashMap::new();
         for note in &mut notes {
@@ -56,6 +56,8 @@ impl Rebase {
         }
         score.notes = notes;
         score.active_notes = source.active_notes.clone();
+        // A negative BPM can reverse the order of bar positions.
+        score.sort_active_notes();
 
         push_rebased_source_events(source, self.offset, &mut score);
         score.init_events();

@@ -528,8 +528,8 @@ impl PyScore {
         self.inner.active_notes.len()
     }
 
-    /// Judgeable notes, including automatic hold ticks.
-    fn combo_count(&self) -> usize {
+    /// Judgeable notes, including automatic hold ticks, capped at 2**64 - 1.
+    fn combo_count(&self) -> u64 {
         self.inner.combo_count()
     }
 

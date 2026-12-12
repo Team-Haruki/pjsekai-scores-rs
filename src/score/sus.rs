@@ -182,7 +182,12 @@ impl NoteInfo {
 }
 
 impl Score {
-    /// Convert raw SUS cells in `notes` to active notes and their attachments.
+    /// Normalize raw SUS cells in `notes`, merging cells at the same time and
+    /// lane before linking notes and attachments. Guides merge separately.
+    ///
+    /// Call this only on raw cells. Calling it on an already linked arena,
+    /// including one built from chart JSON, can merge distinct notes and
+    /// discard explicit connections.
     pub fn init_notes(&mut self) {
         let mut cells: Vec<_> = self
             .notes
@@ -212,6 +217,9 @@ impl Score {
             }
         }
         chains.push_time(self, &mut slots);
+        // Different exact bars can share a float32 key. Keep the linked arena
+        // intact and order only the indices used for layout and timing.
+        self.sort_active_notes();
     }
 
     fn push_attachment(&mut self, note: NoteData) -> NoteIdx {

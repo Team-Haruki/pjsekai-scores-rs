@@ -1,5 +1,6 @@
 mod sus;
 
+use num::integer::{div_ceil, div_floor};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -20,7 +21,8 @@ pub struct Score {
     pub meta: Meta,
     /// Arena of all notes; indices are stable after init
     pub notes: Vec<NoteData>,
-    /// Linked objects including guides and hidden nodes, excluding attachments and combo ticks.
+    /// Linked objects in exact bar order, including guides and hidden nodes,
+    /// excluding attachments and combo ticks.
     pub active_notes: Vec<NoteIdx>,
     pub events: Vec<Event>,
     /// Cached timed events (time_fraction, merged_event) — uses Fraction for exact arithmetic
@@ -135,18 +137,30 @@ impl Score {
                 .last()
                 .map_or(Fraction::from_integer(4), |&(_, length)| length);
             let beats = Fraction::new(item.tick.into(), ticks_per_beat.0.into());
-            self.events
-                .push(Event::new(bar + beats / length).with_speed(item.speed));
+            // Even with a valid signature, a large bar and tick resolution can
+            // overflow the position's numerator. Skip only that speed change.
+            if let Some(position) = beats
+                .checked_div(length)
+                .and_then(|offset| bar.checked_add(offset))
+            {
+                self.events
+                    .push(Event::new(position).with_speed(item.speed));
+            }
         }
 
         self.init_notes();
         self.init_events();
     }
 
+    pub(crate) fn sort_active_notes(&mut self) {
+        self.active_notes.sort_by_key(|&idx| self.notes[idx].bar());
+    }
+
     /// Number of judgments, including automatic hold ticks on the eight-per-bar grid.
     /// Guides and hidden nodes do not score, but hidden endpoints still bound holds.
-    pub fn combo_count(&self) -> usize {
-        let mut count = 0;
+    /// The count saturates at `u64::MAX`.
+    pub fn combo_count(&self) -> u64 {
+        let mut count = 0u64;
         for &idx in &self.active_notes {
             let note = &self.notes[idx];
             if let Some(slide) = note.as_slide() {
@@ -156,15 +170,11 @@ impl Score {
                 if note.note_type() == SlideType::End as i32
                     && let Some(head) = self.notes.get(slide.head_idx)
                 {
-                    // Count the grid points strictly inside the hold. A relay on
-                    // a grid point is a separate judgment from the automatic tick.
-                    let grid = Fraction::from_integer(8);
-                    let first = (head.bar() * grid).floor() + 1;
-                    let stop = (note.bar() * grid).ceil();
-                    count += (stop - first).max(0) as usize;
+                    // A relay on a grid point scores separately from its automatic tick.
+                    count = count.saturating_add(hold_ticks(head.bar(), note.bar()));
                 }
             }
-            count += usize::from(!note.is_none(&self.notes));
+            count = count.saturating_add(u64::from(!note.is_none(&self.notes)));
         }
         count
     }
@@ -342,6 +352,14 @@ impl Default for Score {
     fn default() -> Self {
         Score::new()
     }
+}
+
+/// Count eighth-bar grid points strictly inside a hold. Widen before scaling
+/// because even a representable JSON bar can exceed i64 on the grid.
+fn hold_ticks(start: Fraction, end: Fraction) -> u64 {
+    let first = div_floor(i128::from(*start.numer()) * 8, i128::from(*start.denom())) + 1;
+    let stop = div_ceil(i128::from(*end.numer()) * 8, i128::from(*end.denom()));
+    u64::try_from((stop - first).max(0)).unwrap_or(u64::MAX)
 }
 
 fn events_equal(a: &Event, b: &Event) -> bool {
