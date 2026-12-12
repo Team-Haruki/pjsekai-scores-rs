@@ -29,8 +29,8 @@ use self::canvas::{Canvas, ClippedImage, Image, Paint, PaintStyle, Rect};
 use self::text::{Font, FontStyle, Typeface, Unichar};
 
 use crate::drawing::{
-    CoverObject, Drawing, DrawingConfig, SpeedMark, event_label, next_slide_path_node,
-    speed_arrow_geometry, speed_marks,
+    CoverObject, Drawing, DrawingConfig, SpeedMark, combo_label_position, event_label,
+    next_slide_path_node, speed_arrow_geometry, speed_marks,
 };
 use crate::fraction::Fraction;
 use crate::lyric::Lyric;
@@ -867,8 +867,10 @@ impl<'a> DirectRenderer<'a> {
 
         self.draw_segment_grid(canvas, score, segment, bar_stop_f);
 
-        let combo_bars = render_index.combo_bars.as_deref();
-        self.draw_event_labels(canvas, score, segment.start, segment.stop, combo_bars);
+        self.draw_event_labels(canvas, score, segment.start, segment.stop);
+        if let Some(combo_bars) = render_index.combo_bars.as_deref() {
+            self.draw_combo_labels(canvas, score, segment, bar_stop_f, combo_bars);
+        }
         let speed_marks = speed_marks(cfg, score, bar_start_f, bar_stop_f);
         if let Some(lyric) = lyric {
             self.draw_lyrics(canvas, score, lyric, bar_start_f, bar_stop_f);
@@ -1168,7 +1170,6 @@ impl<'a> DirectRenderer<'a> {
         score: &mut Score,
         bar_start: i32,
         bar_stop: i32,
-        combo_bars: Option<&[Fraction]>,
     ) {
         let bar_stop_f = Fraction::from_integer(bar_stop as i64);
         let mut print_events: Vec<Event> = Vec::new();
@@ -1184,7 +1185,34 @@ impl<'a> DirectRenderer<'a> {
         }
 
         for event in &print_events {
-            self.draw_skia_event_text(canvas, score, event, bar_stop_f, combo_bars);
+            self.draw_skia_event_text(canvas, score, event, bar_stop_f);
+        }
+    }
+
+    /// The combo at each bar line of the segment, under the line's left end.
+    fn draw_combo_labels(
+        &self,
+        canvas: &mut Canvas<'_>,
+        score: &mut Score,
+        segment: &Segment,
+        bar_stop: Fraction,
+        combo_bars: &[Fraction],
+    ) {
+        let cfg = &self.drawing.config;
+        for bar in segment.start..=segment.stop {
+            let bar = Fraction::from_integer(bar.into());
+            let y =
+                cfg.time_height * score.get_time_delta_f64(bar, bar_stop) + cfg.time_padding as f64;
+            let (x, y) = combo_label_position(cfg, y);
+            self.draw_text(
+                canvas,
+                &Score::combo_at(combo_bars, bar).to_string(),
+                x,
+                y,
+                "combo-text",
+                TextDefaults::new(RGBA::rgb(0x00, 0x97, 0xa7), 11.0, 700),
+                TextAnchor::End,
+            );
         }
     }
 
@@ -1224,9 +1252,8 @@ impl<'a> DirectRenderer<'a> {
         score: &mut Score,
         event: &Event,
         bar_stop: Fraction,
-        combo_bars: Option<&[Fraction]>,
     ) {
-        let text = event_label(event, combo_bars);
+        let text = event_label(event);
         if text.is_empty() {
             return;
         }

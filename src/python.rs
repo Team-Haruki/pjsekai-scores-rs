@@ -996,7 +996,7 @@ impl PyDrawing {
         self.inner.config.lane_width = v;
     }
 
-    /// Append the combo reached at each bar line to its bar number.
+    /// Write the combo reached at each bar line under its left end.
     #[getter]
     fn combo_labels(&self) -> bool {
         self.inner.config.combo_labels

@@ -276,7 +276,7 @@ class Drawing:
 
     @property
     def combo_labels(self) -> bool:
-        """Append the combo reached at each bar line to its bar number (default True)."""
+        """Write the combo reached at each bar line under its left end (default True)."""
         ...
 
     @combo_labels.setter

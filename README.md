@@ -37,14 +37,14 @@ Both counts use the current score. After a rebase, hold ticks follow the new bar
 
 ## Chart overlays
 
-Both SVG and raster output label each bar number with the combo at that bar line, for example `#57, 812 combo`. A judgment exactly on the line counts. A run of at least four speed changes, each within 16 px of the previous one, is drawn as dashed lines at its first and last change joined by an arrow to the right of the lanes. Isolated changes keep their solid line.
+Both SVG and raster output write the combo at each bar line just under the line's left end, beside the tick labels and clear of the rotated bar number. A judgment exactly on the line counts. A run of at least four speed changes, each within 16 px of the previous one, is drawn as dashed lines at its first and last change joined by an arrow to the right of the lanes. Isolated changes keep their solid line.
 
 | Option | Rust `DrawingConfig` | CLI | Python `Drawing` | WebAssembly `Drawing` |
 |---|---|---|---|---|
-| Combo on bar numbers | `combo_labels` | `--no-combo-labels` | `combo_labels` | `comboLabels` |
+| Combo at bar lines | `combo_labels` | `--no-combo-labels` | `combo_labels` | `comboLabels` |
 | Condensed speed runs | `condense_speed_trend` | `--no-speed-trend` | `condense_speed_trend` | `condenseSpeedTrend` |
 
-Both default to on. The arrow uses the `speed-trend-line` and `speed-trend-head` classes, and the dashed ends use `speed-line-condensed`.
+Both default to on. The combo number uses the `combo-text` class, the arrow uses the `speed-trend-line` and `speed-trend-head` classes, and the dashed ends use `speed-line-condensed`.
 
 ## Performance
 
@@ -105,7 +105,7 @@ Options:
       --perf                     Print render/write timing statistics
   -o, --output <OUTPUT>          Output file path (.svg, .png, .jpg, or .jpeg)
       --generator <GENERATOR>    Generator name shown in the SVG subtitle
-      --no-combo-labels          Do not append the combo reached at each bar line to its bar number
+      --no-combo-labels          Do not write the combo reached at each bar line
       --no-speed-trend           Draw every speed change instead of condensing dense runs into an arrow
   -h, --help                     Print help
 ```

@@ -38,16 +38,18 @@ fn combo_bars_match_the_count_and_include_hold_ticks() {
 }
 
 #[test]
-fn bar_numbers_show_the_combo_unless_disabled() {
+fn bar_lines_show_the_combo_unless_disabled() {
     let svg = drawing().svg(&mut Score::parse(HOLD), None);
-    assert!(svg.contains(">#1, 2 combo<"), "{svg}");
-    assert!(svg.contains(">#2, 10 combo<"));
+    let combo = |n: u64| format!(r#"class="combo-text">{n}</text>"#);
+    assert!(svg.contains(&combo(2)) && svg.contains(&combo(10)), "{svg}");
+    // The bar number keeps its own short label.
+    assert!(svg.contains(">#2<"));
 
     let mut plain = drawing();
     plain.config.combo_labels = false;
     let svg = plain.svg(&mut Score::parse(HOLD), None);
     assert!(svg.contains(">#2<"));
-    assert!(!svg.contains("combo"));
+    assert!(!svg.contains(r#"class="combo-text""#));
 }
 
 #[test]

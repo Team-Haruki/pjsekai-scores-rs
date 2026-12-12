@@ -98,7 +98,7 @@ struct Args {
     #[arg(long)]
     generator: Option<String>,
 
-    /// Do not append the combo reached at each bar line to its bar number
+    /// Do not write the combo reached at each bar line
     #[arg(long)]
     no_combo_labels: bool,
 

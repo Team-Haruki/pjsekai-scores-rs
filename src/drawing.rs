@@ -44,7 +44,7 @@ pub struct DrawingConfig {
     pub font_dirs: Vec<String>,
     /// Generator name shown in the SVG subtitle (default: "HarukiBot NEO")
     pub generator: String,
-    /// Append the combo reached at each bar line to its bar number (default: true).
+    /// Write the combo reached at each bar line under its left end (default: true).
     pub combo_labels: bool,
     /// Draw a dense run of speed changes as its first and last value joined by
     /// an arrow instead of one line per change (default: true).
@@ -706,14 +706,10 @@ impl Drawing {
             write_speed_mark(&mark, cfg, &mut speed_lines);
         }
 
-        self.write_event_texts(
-            score,
-            &print_events,
-            bar_start_f,
-            bar_stop_f,
-            combo_bars,
-            &mut svg,
-        );
+        self.write_event_texts(score, &print_events, bar_start_f, bar_stop_f, &mut svg);
+        if let Some(combo_bars) = combo_bars {
+            self.write_combo_labels(score, bar_start, bar_stop, bar_stop_f, combo_bars, &mut svg);
+        }
 
         self.write_lyrics(score, lyric, bar_start_f, bar_stop_f, &mut svg);
 
@@ -1092,14 +1088,13 @@ impl Drawing {
         events: &[Event],
         bar_start: Fraction,
         bar_stop: Fraction,
-        combo_bars: Option<&[Fraction]>,
         out: &mut String,
     ) {
         for event in events {
             if !bar_in_sentence(event.bar, bar_start, bar_stop) {
                 continue;
             }
-            let text = event_label(event, combo_bars);
+            let text = event_label(event);
             if text.is_empty() {
                 continue;
             }
@@ -1118,6 +1113,32 @@ impl Drawing {
                     "bar-count-text"
                 },
                 escape_xml(&text),
+            )
+            .unwrap();
+        }
+    }
+
+    /// The combo at each bar line of the sentence, under the line's left end.
+    fn write_combo_labels(
+        &self,
+        score: &mut Score,
+        bar_start: i32,
+        bar_stop: i32,
+        bar_stop_f: Fraction,
+        combo_bars: &[Fraction],
+        out: &mut String,
+    ) {
+        for bar in bar_start..=bar_stop {
+            let bar = Fraction::from_integer(bar.into());
+            let y = self.config.time_height * score.get_time_delta_f64(bar, bar_stop_f)
+                + self.config.time_padding as f64;
+            let (x, y) = combo_label_position(&self.config, y);
+            write!(
+                out,
+                r#"<text x="{}" y="{}" class="combo-text">{}</text>"#,
+                round(x),
+                round(y),
+                Score::combo_at(combo_bars, bar),
             )
             .unwrap();
         }
@@ -1697,16 +1718,11 @@ fn event_is_special(event: &Event) -> bool {
         || event.text.is_some()
 }
 
-/// Label of a bar line or event flag. `combo_bars` is the sorted output of
-/// [`Score::combo_bars`]; with it, a bar number also shows the combo reached
-/// once every judgment at or before that bar line has been hit.
-pub(crate) fn event_label(event: &Event, combo_bars: Option<&[Fraction]>) -> String {
+/// Label of a bar line or event flag.
+pub(crate) fn event_label(event: &Event) -> String {
     let mut parts = Vec::new();
     if event.bar.trunc() == *event.bar.numer() && *event.bar.denom() == 1 {
         parts.push(format!("#{}", format_g(event.bar.to_f64())));
-        if let Some(combo_bars) = combo_bars {
-            parts.push(format!("{} combo", Score::combo_at(combo_bars, event.bar)));
-        }
     }
     if let Some(bpm) = event.bpm {
         parts.push(format!("{} BPM", format_g(bpm.to_f64())));
@@ -1721,6 +1737,12 @@ pub(crate) fn event_label(event: &Event, combo_bars: Option<&[Fraction]>) -> Str
         parts.push(text.clone());
     }
     parts.join(", ")
+}
+
+/// Baseline of the combo number for a bar line at `line_y`: right-aligned with
+/// the tick labels, just under the line. The bar number is rotated above it.
+pub(crate) fn combo_label_position(cfg: &DrawingConfig, line_y: f64) -> (f64, f64) {
+    (cfg.lane_padding as f64 - 4.0, line_y + 13.0)
 }
 
 /// Speed changes at most this many pixels apart form one run, and a run of at
