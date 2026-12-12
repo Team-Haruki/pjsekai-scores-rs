@@ -137,7 +137,7 @@ Rebase copies the linked arena and active indices, retimes every distinct note a
 
 ### SVG rendering (drawing.rs)
 
-SVG and raster share `Drawing::get_bezier_coordinates` and `next_slide_path_node`. Use exact quadratic easing in time for the centre of a curved segment and interpolate its width linearly. Skip relays sit on the curve and do not bend it.
+SVG and raster share `Drawing::get_bezier_coordinates` and `next_slide_path_node`. They also share `speed_marks`, which groups a sentence's speed changes. A change within 16 px of the previous one joins its run, and a run of at least four is condensed to dashed end lines plus an arrow, as in the viewer's sus2img. They share `combo_label_position` too, which places `Score::combo_at` under the left end of each bar line when `DrawingConfig::combo_labels` is set. `combo_count` and `combo_bars` walk the same judgments, so the labels always agree with the total. Use exact quadratic easing in time for the centre of a curved segment and interpolate its width linearly. Skip relays sit on the curve and do not bend it.
 
 The SVG output is built directly into a `String` via `std::fmt::Write` — there is no DOM library. Only the default theme (`css/default.css`) is embedded at compile time with `include_str!`; the other files in `css/` (`black`, `white`, `guess`, `color`) are not referenced by the code and are used by passing them as a custom stylesheet (CLI `--css`, Python `style_sheet=`), which is appended after the default theme.
 

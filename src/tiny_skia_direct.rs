@@ -28,7 +28,10 @@ use tiny_skia::{Color, PathBuilder, Pixmap, PixmapMut};
 use self::canvas::{Canvas, ClippedImage, Image, Paint, PaintStyle, Rect};
 use self::text::{Font, FontStyle, Typeface, Unichar};
 
-use crate::drawing::{CoverObject, Drawing, DrawingConfig, next_slide_path_node};
+use crate::drawing::{
+    CoverObject, Drawing, DrawingConfig, SpeedMark, combo_label_position, event_label,
+    next_slide_path_node, speed_arrow_geometry, speed_marks,
+};
 use crate::fraction::Fraction;
 use crate::lyric::Lyric;
 use crate::notes::directional::DirectionalType;
@@ -575,7 +578,8 @@ impl<'a> DirectRenderer<'a> {
     ) -> Result<(), SkiaDirectError> {
         let cfg = &self.drawing.config;
         let notes_snapshot = score.notes.clone();
-        let render_index = RenderIndex::new(&score.active_notes, &notes_snapshot);
+        let mut render_index = RenderIndex::new(&score.active_notes, &notes_snapshot);
+        render_index.combo_bars = cfg.combo_labels.then(|| score.combo_bars());
         let mut x_offset = 0.0;
         if renders_segment_rasters(layout) {
             // The page chrome is drawn on this thread while the workers render
@@ -863,7 +867,11 @@ impl<'a> DirectRenderer<'a> {
 
         self.draw_segment_grid(canvas, score, segment, bar_stop_f);
 
-        let speed_lines = self.draw_event_labels(canvas, score, segment.start, segment.stop);
+        self.draw_event_labels(canvas, score, segment.start, segment.stop);
+        if let Some(combo_bars) = render_index.combo_bars.as_deref() {
+            self.draw_combo_labels(canvas, score, segment, bar_stop_f, combo_bars);
+        }
+        let speed_marks = speed_marks(cfg, score, bar_start_f, bar_stop_f);
         if let Some(lyric) = lyric {
             self.draw_lyrics(canvas, score, lyric, bar_start_f, bar_stop_f);
         }
@@ -876,7 +884,7 @@ impl<'a> DirectRenderer<'a> {
             bar_start_f,
             bar_stop_f,
         );
-        self.draw_speed_lines(canvas, speed_lines);
+        self.draw_speed_marks(canvas, &speed_marks);
     }
 
     fn draw_segment_covers(
@@ -1092,31 +1100,70 @@ impl<'a> DirectRenderer<'a> {
         }
     }
 
-    fn draw_speed_lines(&self, canvas: &mut Canvas<'_>, speed_lines: Vec<SpeedLine>) {
+    fn draw_speed_marks(&self, canvas: &mut Canvas<'_>, marks: &[SpeedMark]) {
         let cfg = &self.drawing.config;
         let x1 = cfg.lane_padding as f64;
         let x2 = cfg.lane_width as f64 * cfg.n_lanes as f64 + x1;
-        for speed in speed_lines {
-            self.draw_line(
-                canvas,
-                x1,
-                speed.y,
-                x2,
-                speed.y,
-                "speed-line",
-                RGBA::rgb(0xff, 0x33, 0xff),
-                1.0,
-            );
-            self.draw_text(
-                canvas,
-                &format!("{}x", format_g(speed.speed)),
-                x2 - 2.0,
-                speed.y - 2.0,
-                "speed-text",
-                TextDefaults::new(RGBA::rgb(0xff, 0x33, 0xff), 12.0, 400),
-                TextAnchor::End,
-            );
+        let magenta = RGBA::rgb(0xff, 0x33, 0xff);
+        for mark in marks {
+            match *mark {
+                SpeedMark::Line {
+                    y,
+                    label_y,
+                    speed,
+                    condensed: false,
+                } => {
+                    self.draw_line(canvas, x1, y, x2, y, "speed-line", magenta, 1.0);
+                    self.draw_speed_text(canvas, speed, x2, label_y);
+                }
+                SpeedMark::Line {
+                    y,
+                    label_y,
+                    speed,
+                    condensed: true,
+                } => {
+                    // `stroke-dasharray: 5 4`, drawn as separate dashes.
+                    let mut x = x1;
+                    while x < x2 {
+                        let end = (x + 5.0).min(x2);
+                        self.draw_line(canvas, x, y, end, y, "speed-line-condensed", magenta, 1.0);
+                        x += 9.0;
+                    }
+                    self.draw_speed_text(canvas, speed, x2, label_y);
+                }
+                SpeedMark::Arrow { x, from_y, to_y } => {
+                    let (shaft_end, head) = speed_arrow_geometry(x, from_y, to_y);
+                    let line = self.styles.get("speed-trend-line");
+                    let color = line
+                        .stroke
+                        .unwrap_or(magenta)
+                        .with_alpha_factor(line.stroke_opacity.unwrap_or(0.7));
+                    canvas.draw_line(
+                        (as_f32(x), as_f32(from_y)),
+                        (as_f32(x), as_f32(shaft_end)),
+                        &stroke_paint(color, line.stroke_width.unwrap_or(1.5)),
+                    );
+                    let fill = self.styles.get("speed-trend-head");
+                    let color = fill
+                        .fill
+                        .unwrap_or(magenta)
+                        .with_alpha_factor(fill.fill_opacity.unwrap_or(0.7));
+                    draw_polygon(canvas, &head, fill_paint(color));
+                }
+            }
         }
+    }
+
+    fn draw_speed_text(&self, canvas: &mut Canvas<'_>, speed: f64, x2: f64, baseline: f64) {
+        self.draw_text(
+            canvas,
+            &format!("{}x", format_g(speed)),
+            x2 - 2.0,
+            baseline,
+            "speed-text",
+            TextDefaults::new(RGBA::rgb(0xff, 0x33, 0xff), 12.0, 400),
+            TextAnchor::End,
+        );
     }
 
     fn draw_event_labels(
@@ -1125,18 +1172,14 @@ impl<'a> DirectRenderer<'a> {
         score: &mut Score,
         bar_start: i32,
         bar_stop: i32,
-    ) -> Vec<SpeedLine> {
-        let cfg = &self.drawing.config;
+    ) {
         let bar_stop_f = Fraction::from_integer(bar_stop as i64);
-        let mut speed_lines = Vec::new();
         let mut print_events: Vec<Event> = Vec::new();
         let all_events = skia_sentence_events(score, bar_start, bar_stop);
 
         for event in &all_events {
-            if let Some(speed) = event.speed {
-                let y = cfg.time_height * score.get_time_delta_f64(event.bar, bar_stop_f)
-                    + cfg.time_padding as f64;
-                speed_lines.push(SpeedLine { y, speed });
+            // Speed changes are drawn by `speed_marks`.
+            if event.speed.is_some() {
                 continue;
             }
             merge_skia_print_event(&mut print_events, event);
@@ -1146,8 +1189,33 @@ impl<'a> DirectRenderer<'a> {
         for event in &print_events {
             self.draw_skia_event_text(canvas, score, event, bar_stop_f);
         }
+    }
 
-        speed_lines
+    /// The combo at each bar line of the segment, under the line's left end.
+    fn draw_combo_labels(
+        &self,
+        canvas: &mut Canvas<'_>,
+        score: &mut Score,
+        segment: &Segment,
+        bar_stop: Fraction,
+        combo_bars: &[Fraction],
+    ) {
+        let cfg = &self.drawing.config;
+        for bar in segment.start..=segment.stop {
+            let bar = Fraction::from_integer(bar.into());
+            let y =
+                cfg.time_height * score.get_time_delta_f64(bar, bar_stop) + cfg.time_padding as f64;
+            let (x, y) = combo_label_position(cfg, y);
+            self.draw_text(
+                canvas,
+                &Score::combo_at(combo_bars, bar).to_string(),
+                x,
+                y,
+                "combo-text",
+                TextDefaults::new(RGBA::rgb(0x00, 0x97, 0xa7), 11.0, 700),
+                TextAnchor::Start,
+            );
+        }
     }
 
     fn draw_skia_event_flag(
@@ -1187,7 +1255,7 @@ impl<'a> DirectRenderer<'a> {
         event: &Event,
         bar_stop: Fraction,
     ) {
-        let text = skia_event_label(event);
+        let text = event_label(event);
         if text.is_empty() {
             return;
         }
@@ -2045,6 +2113,8 @@ struct RenderIndex {
     slide_starts: Vec<NoteIdx>,
     slide_start_bars: Vec<Fraction>,
     next_ticks: Vec<NoteIdx>,
+    /// Sorted judgment bars for the combo labels, when they are enabled.
+    combo_bars: Option<Vec<Fraction>>,
 }
 
 impl RenderIndex {
@@ -2098,6 +2168,7 @@ impl RenderIndex {
             slide_starts,
             slide_start_bars,
             next_ticks,
+            combo_bars: None,
         }
     }
 }
@@ -2110,11 +2181,6 @@ enum TickCommand {
         note_idx: NoteIdx,
         next_idx: NoteIdx,
     },
-}
-
-struct SpeedLine {
-    y: f64,
-    speed: f64,
 }
 
 struct AmongCommand {
@@ -2657,26 +2723,6 @@ fn skia_event_special(event: &Event) -> bool {
         || event.speed.is_some()
         || event.section.is_some()
         || event.text.is_some()
-}
-
-fn skia_event_label(event: &Event) -> String {
-    let mut parts = Vec::new();
-    if event.bar.trunc() == *event.bar.numer() && *event.bar.denom() == 1 {
-        parts.push(format!("#{}", format_g(event.bar.to_f64())));
-    }
-    if let Some(bpm) = event.bpm {
-        parts.push(format!("{} BPM", format_g(bpm.to_f64())));
-    }
-    if let Some(bar_length) = event.bar_length {
-        parts.push(format!("{}/4", format_g(bar_length.to_f64())));
-    }
-    if let Some(section) = &event.section {
-        parts.push(section.clone());
-    }
-    if let Some(text) = &event.text {
-        parts.push(text.clone());
-    }
-    parts.join(", ")
 }
 
 fn collect_slide_commands(
@@ -3368,6 +3414,8 @@ struct CssRuleStyle {
     fill: Option<RGBA>,
     stroke: Option<RGBA>,
     stroke_width: Option<f32>,
+    stroke_opacity: Option<f64>,
+    fill_opacity: Option<f64>,
     font_size: Option<f32>,
     font_weight: Option<i32>,
     font_families: Option<Vec<String>>,
@@ -3459,6 +3507,12 @@ impl CssRuleStyle {
         if other.stroke_width.is_some() {
             self.stroke_width = other.stroke_width;
         }
+        if other.stroke_opacity.is_some() {
+            self.stroke_opacity = other.stroke_opacity;
+        }
+        if other.fill_opacity.is_some() {
+            self.fill_opacity = other.fill_opacity;
+        }
         if other.font_size.is_some() {
             self.font_size = other.font_size;
         }
@@ -3469,6 +3523,15 @@ impl CssRuleStyle {
             self.font_families.clone_from(&other.font_families);
         }
     }
+}
+
+fn parse_css_opacity(value: &str) -> Option<f64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
 }
 
 fn parse_css_body(body: &str) -> CssRuleStyle {
@@ -3483,6 +3546,8 @@ fn parse_css_body(body: &str) -> CssRuleStyle {
             "fill" => style.fill = parse_color(value),
             "stroke" => style.stroke = parse_color(value),
             "stroke-width" => style.stroke_width = parse_css_number(value),
+            "stroke-opacity" => style.stroke_opacity = parse_css_opacity(value),
+            "fill-opacity" => style.fill_opacity = parse_css_opacity(value),
             "font-size" => style.font_size = parse_css_number(value),
             "font-weight" => style.font_weight = value.parse::<i32>().ok(),
             "font-family" => style.font_families = parse_font_families(value),

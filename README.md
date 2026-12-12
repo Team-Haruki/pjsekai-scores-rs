@@ -33,6 +33,19 @@ For `.sus`, cells at the same time and lane merge in file order before slides ar
 
 Both counts use the current score. After a rebase, hold ticks follow the new bar grid. Custom chart JSON keeps its explicit note connections.
 
+`score.combo_bars()` lists the bar position of every judgment, and `Score::combo_at(&bars, bar)` gives the combo reached once every judgment at or before `bar` has been hit.
+
+## Chart overlays
+
+Both SVG and raster output write the combo at each bar line just under the line, left-aligned at the page edge, so it stays clear of the right-aligned tick labels and the rotated bar number. A judgment exactly on the line counts. A run of at least four speed changes, each within 16 px of the previous one, is drawn as dashed lines at its first and last change joined by an arrow to the right of the lanes. Isolated changes keep their solid line. When two labelled lines are closer than a label's height, the lower label moves under its line, and a third is pushed up clear of the others.
+
+| Option | Rust `DrawingConfig` | CLI | Python `Drawing` | WebAssembly `Drawing` |
+|---|---|---|---|---|
+| Combo at bar lines | `combo_labels` | `--no-combo-labels` | `combo_labels` | `comboLabels` |
+| Condensed speed runs | `condense_speed_trend` | `--no-speed-trend` | `condense_speed_trend` | `condenseSpeedTrend` |
+
+Both default to on. The combo number uses the `combo-text` class, the arrow uses the `speed-trend-line` and `speed-trend-head` classes, and the dashed ends use `speed-line-condensed`.
+
 ## Performance
 
 Benchmarked against the original Python implementation (`pjsekai/scores`) on the same input (`.sus` → SVG, 30 iterations, median):
@@ -92,6 +105,8 @@ Options:
       --perf                     Print render/write timing statistics
   -o, --output <OUTPUT>          Output file path (.svg, .png, .jpg, or .jpeg)
       --generator <GENERATOR>    Generator name shown in the SVG subtitle
+      --no-combo-labels          Do not write the combo reached at each bar line
+      --no-speed-trend           Draw every speed change instead of condensing dense runs into an arrow
   -h, --help                     Print help
 ```
 

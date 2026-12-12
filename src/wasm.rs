@@ -261,6 +261,26 @@ impl WasmDrawing {
         self.inner.set_note_asset_extension(extension);
     }
 
+    #[wasm_bindgen(getter, js_name = comboLabels)]
+    pub fn combo_labels(&self) -> bool {
+        self.inner.config.combo_labels
+    }
+
+    #[wasm_bindgen(setter, js_name = comboLabels)]
+    pub fn set_combo_labels(&mut self, value: bool) {
+        self.inner.config.combo_labels = value;
+    }
+
+    #[wasm_bindgen(getter, js_name = condenseSpeedTrend)]
+    pub fn condense_speed_trend(&self) -> bool {
+        self.inner.config.condense_speed_trend
+    }
+
+    #[wasm_bindgen(setter, js_name = condenseSpeedTrend)]
+    pub fn set_condense_speed_trend(&mut self, value: bool) {
+        self.inner.config.condense_speed_trend = value;
+    }
+
     #[wasm_bindgen(getter, js_name = noteSize)]
     pub fn note_size(&self) -> i32 {
         self.inner.config.note_size
