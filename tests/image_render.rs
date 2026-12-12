@@ -43,7 +43,7 @@ const CHART: &str = r##"
 fn font_css(family: &str) -> String {
     format!(
         ".title, .subtitle, .bar-count-text, .event-text, .speed-text, .lyric-text, \
-         .tick-text, .skill-text, .fever-text {{ font-family: \"{family}\"; }}\n"
+         .tick-text, .skill-text, .fever-text, .combo-text {{ font-family: \"{family}\"; }}\n"
     )
 }
 
