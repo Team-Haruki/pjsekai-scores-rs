@@ -523,9 +523,14 @@ impl PyScore {
         }
     }
 
-    /// Get the number of active notes
+    /// Active note objects, including guides and hidden nodes, excluding automatic ticks.
     fn note_count(&self) -> usize {
         self.inner.active_notes.len()
+    }
+
+    /// Judgeable notes, including automatic hold ticks, capped at 2**64 - 1.
+    fn combo_count(&self) -> u64 {
+        self.inner.combo_count()
     }
 
     /// Get the number of events

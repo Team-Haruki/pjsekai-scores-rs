@@ -1,16 +1,17 @@
+mod sus;
+
+use num::integer::{div_ceil, div_floor};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use crate::fraction::Fraction;
-use crate::line::{
-    BpmDefinition, BpmReference, Line, ParsedItem, SpeedControl, SpeedDefinition, TicksPerBeat,
-};
+use crate::line::{BpmDefinition, BpmReference, Line, ParsedItem, TicksPerBeat};
 use crate::meta::Meta;
 use crate::notes::event::Event;
 use crate::notes::slide::SlideType;
-use crate::notes::{NO_NOTE, NoteData, NoteIdx};
+use crate::notes::{NoteData, NoteIdx};
 use crate::score_json::{ScoreJsonError, parse_score_json};
 
 /// The main score container. Holds all parsed notes in an arena
@@ -20,7 +21,8 @@ pub struct Score {
     pub meta: Meta,
     /// Arena of all notes; indices are stable after init
     pub notes: Vec<NoteData>,
-    /// Indices into `notes` that are "active" (not deleted during linking)
+    /// Linked objects in exact bar order, including guides and hidden nodes,
+    /// excluding attachments and combo ticks.
     pub active_notes: Vec<NoteIdx>,
     pub events: Vec<Event>,
     /// Cached timed events (time_fraction, merged_event) — uses Fraction for exact arithmetic
@@ -70,8 +72,7 @@ impl Score {
     /// Parse from .sus string content
     pub fn parse(content: &str) -> Score {
         let mut score = Score::new();
-        let lines: Vec<Line> = content.lines().map(Line::new).collect();
-        score.init_by_lines(&lines);
+        score.init_by_lines(content.lines().map(Line::new));
         score
     }
 
@@ -89,15 +90,10 @@ impl Score {
         }
     }
 
-    fn init_by_lines(&mut self, lines: &[Line]) {
-        self.meta = Meta::new();
-        self.notes.clear();
-        self.events.clear();
-        self.timed_events_cache = None;
-
+    fn init_by_lines(&mut self, lines: impl Iterator<Item = Line>) {
         let mut bpm_definitions: HashMap<i32, Fraction> = HashMap::new();
-        let mut _speed_definitions: HashMap<i32, SpeedDefinition> = HashMap::new();
-        let mut _speed_control = SpeedControl { id: None };
+        let mut speeds = Vec::new();
+        let mut signatures = Vec::new();
         let mut ticks_per_beat = TicksPerBeat::default();
 
         for line in lines {
@@ -109,19 +105,12 @@ impl Score {
                     ParsedItem::TicksPerBeat(tpb) => {
                         ticks_per_beat = tpb;
                     }
-                    ParsedItem::SpeedControl(sc) => {
-                        _speed_control = sc;
-                    }
-                    ParsedItem::SpeedDefinition(sd) => {
-                        let id = sd.id;
-                        for item in &sd.items {
-                            let bar = Fraction::from_integer(item.bar as i64)
-                                + Fraction::new(item.tick as i64, ticks_per_beat.0 as i64 * 4);
-                            self.events.push(Event::new(bar).with_speed(item.speed));
-                        }
-                        _speed_definitions.insert(id, sd);
-                    }
+                    ParsedItem::SpeedControl(_) => {}
+                    ParsedItem::SpeedDefinition(sd) => speeds.extend(sd.items),
                     ParsedItem::Event(e) => {
+                        if let Some(length) = e.bar_length {
+                            signatures.push((e.bar, length));
+                        }
                         self.events.push(e);
                     }
                     ParsedItem::BpmDefinition(BpmDefinition { id, bpm }) => {
@@ -139,187 +128,55 @@ impl Score {
             }
         }
 
+        // TIL can precede both the ticks_per_beat request and the signatures.
+        signatures.sort_by_key(|&(bar, _)| bar);
+        for item in speeds {
+            let bar = Fraction::from_integer(item.bar.into());
+            let n = signatures.partition_point(|&(start, _)| start <= bar);
+            let length = signatures[..n]
+                .last()
+                .map_or(Fraction::from_integer(4), |&(_, length)| length);
+            let beats = Fraction::new(item.tick.into(), ticks_per_beat.0.into());
+            // Even with a valid signature, a large bar and tick resolution can
+            // overflow the position's numerator. Skip only that speed change.
+            if let Some(position) = beats
+                .checked_div(length)
+                .and_then(|offset| bar.checked_add(offset))
+            {
+                self.events
+                    .push(Event::new(position).with_speed(item.speed));
+            }
+        }
+
         self.init_notes();
         self.init_events();
     }
 
-    /// Multi-pass note linking algorithm matching Python's _init_notes
-    pub fn init_notes(&mut self) {
-        self.notes.sort_by(|a, b| {
-            a.bar()
-                .partial_cmp(&b.bar())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let n = self.notes.len();
-        let mut note_deleted = vec![false; n];
-        let mut note_indexes: HashMap<Fraction, Vec<usize>> = HashMap::new();
-        self.index_valid_notes(&mut note_deleted, &mut note_indexes);
-        self.link_directional_attachments(&mut note_deleted, &note_indexes);
-        self.link_slides(&mut note_deleted, &note_indexes);
-        self.active_notes = (0..n).filter(|&i| !note_deleted[i]).collect();
+    pub(crate) fn sort_active_notes(&mut self) {
+        self.active_notes.sort_by_key(|&idx| self.notes[idx].bar());
     }
 
-    fn index_valid_notes(
-        &mut self,
-        note_deleted: &mut [bool],
-        note_indexes: &mut HashMap<Fraction, Vec<usize>>,
-    ) {
-        for (note_idx, is_deleted) in note_deleted.iter_mut().enumerate() {
-            let lane = self.notes[note_idx].lane();
-            if (0..12).contains(&(lane - 2)) {
-                note_indexes
-                    .entry(self.notes[note_idx].bar())
-                    .or_default()
-                    .push(note_idx);
-                continue;
-            }
-            *is_deleted = true;
-            self.events.push(invalid_note_event(&self.notes[note_idx]));
-        }
-    }
-
-    fn link_directional_attachments(
-        &mut self,
-        note_deleted: &mut [bool],
-        note_indexes: &HashMap<Fraction, Vec<usize>>,
-    ) {
-        for note_idx in 0..self.notes.len() {
-            if note_deleted[note_idx] || !self.notes[note_idx].is_directional() {
-                continue;
-            }
-            let indexes = note_indexes
-                .get(&self.notes[note_idx].bar())
-                .map_or(&[][..], Vec::as_slice);
-            self.link_directional_taps(note_idx, indexes, note_deleted);
-        }
-    }
-
-    fn link_directional_taps(
-        &mut self,
-        directional_idx: usize,
-        indexes: &[usize],
-        note_deleted: &mut [bool],
-    ) {
-        for &tap_idx in indexes {
-            if note_deleted[tap_idx] || !self.notes[tap_idx].is_tap() {
-                continue;
-            }
-            if !notes_share_slot(&self.notes[directional_idx], &self.notes[tap_idx]) {
-                continue;
-            }
-            note_deleted[tap_idx] = true;
-            if let Some(directional) = self.notes[directional_idx].as_directional_mut() {
-                directional.tap_idx = tap_idx;
-            }
-        }
-    }
-
-    fn link_slides(
-        &mut self,
-        note_deleted: &mut [bool],
-        note_indexes: &HashMap<Fraction, Vec<usize>>,
-    ) {
-        for slide_idx in 0..self.notes.len() {
-            if note_deleted[slide_idx] || !self.notes[slide_idx].is_slide() {
-                continue;
-            }
-            self.initialize_slide_head(slide_idx);
-            let indexes = note_indexes
-                .get(&self.notes[slide_idx].bar())
-                .map_or(&[][..], Vec::as_slice);
-            self.link_slide_taps(slide_idx, indexes, note_deleted);
-            self.link_slide_directionals(slide_idx, indexes, note_deleted);
-            self.link_next_slide(slide_idx, note_deleted);
-        }
-    }
-
-    fn initialize_slide_head(&mut self, slide_idx: usize) {
-        if let Some(slide) = self.notes[slide_idx].as_slide_mut()
-            && slide.head_idx == NO_NOTE
-        {
-            slide.head_idx = slide_idx;
-        }
-    }
-
-    fn link_slide_taps(&mut self, slide_idx: usize, indexes: &[usize], note_deleted: &mut [bool]) {
-        for &tap_idx in indexes {
-            if note_deleted[tap_idx] || !self.notes[tap_idx].is_tap() {
-                continue;
-            }
-            if !notes_share_slot(&self.notes[slide_idx], &self.notes[tap_idx]) {
-                continue;
-            }
-            note_deleted[tap_idx] = true;
-            if let Some(slide) = self.notes[slide_idx].as_slide_mut() {
-                slide.tap_idx = tap_idx;
-            }
-        }
-    }
-
-    fn link_slide_directionals(
-        &mut self,
-        slide_idx: usize,
-        indexes: &[usize],
-        note_deleted: &mut [bool],
-    ) {
-        for &directional_idx in indexes {
-            if note_deleted[directional_idx] || !self.notes[directional_idx].is_directional() {
-                continue;
-            }
-            if !notes_share_slot(&self.notes[slide_idx], &self.notes[directional_idx]) {
-                continue;
-            }
-            note_deleted[directional_idx] = true;
-            let tap_idx = self.notes[directional_idx]
-                .as_directional()
-                .map(|directional| directional.tap_idx)
-                .unwrap_or(NO_NOTE);
-            if let Some(slide) = self.notes[slide_idx].as_slide_mut() {
-                slide.directional_idx = directional_idx;
-                if tap_idx != NO_NOTE {
-                    slide.tap_idx = tap_idx;
+    /// Number of judgments, including automatic hold ticks on the eight-per-bar grid.
+    /// Guides and hidden nodes do not score, but hidden endpoints still bound holds.
+    /// The count saturates at `u64::MAX`.
+    pub fn combo_count(&self) -> u64 {
+        let mut count = 0u64;
+        for &idx in &self.active_notes {
+            let note = &self.notes[idx];
+            if let Some(slide) = note.as_slide() {
+                if slide.decoration || note.note_type() == SlideType::Invisible as i32 {
+                    continue;
+                }
+                if note.note_type() == SlideType::End as i32
+                    && let Some(head) = self.notes.get(slide.head_idx)
+                {
+                    // A relay on a grid point scores separately from its automatic tick.
+                    count = count.saturating_add(hold_ticks(head.bar(), note.bar()));
                 }
             }
+            count = count.saturating_add(u64::from(!note.is_none(&self.notes)));
         }
-    }
-
-    fn link_next_slide(&mut self, slide_idx: usize, note_deleted: &[bool]) {
-        let Some(slide) = self.notes[slide_idx].as_slide() else {
-            return;
-        };
-        if matches!(
-            SlideType::from_i32(self.notes[slide_idx].note_type()),
-            Some(SlideType::End)
-        ) {
-            return;
-        }
-        let (channel, decoration, head_idx) = (slide.channel, slide.decoration, slide.head_idx);
-        let Some(next_idx) = self.find_next_slide(slide_idx, channel, decoration, note_deleted)
-        else {
-            return;
-        };
-        if let Some(slide) = self.notes[slide_idx].as_slide_mut() {
-            slide.next_idx = next_idx;
-        }
-        if let Some(next_slide) = self.notes[next_idx].as_slide_mut() {
-            next_slide.head_idx = head_idx;
-        }
-    }
-
-    fn find_next_slide(
-        &self,
-        slide_idx: usize,
-        channel: i32,
-        decoration: bool,
-        note_deleted: &[bool],
-    ) -> Option<usize> {
-        (slide_idx + 1..self.notes.len()).find(|&next_idx| {
-            !note_deleted[next_idx]
-                && self.notes[next_idx]
-                    .as_slide()
-                    .is_some_and(|slide| slide.channel == channel && slide.decoration == decoration)
-        })
+        count
     }
 
     /// Dedup fully-identical consecutive events (matches Python's `_init_events`,
@@ -497,19 +354,12 @@ impl Default for Score {
     }
 }
 
-fn invalid_note_event(note: &NoteData) -> Event {
-    let text = if note.lane() == 0 {
-        "SKILL"
-    } else if note.note_type() == 1 {
-        "FEVER CHANCE!"
-    } else {
-        "SUPER FEVER!!"
-    };
-    Event::new(note.bar()).with_text(text.to_string())
-}
-
-fn notes_share_slot(left: &NoteData, right: &NoteData) -> bool {
-    left.bar() == right.bar() && left.lane() == right.lane() && left.width() == right.width()
+/// Count eighth-bar grid points strictly inside a hold. Widen before scaling
+/// because even a representable JSON bar can exceed i64 on the grid.
+fn hold_ticks(start: Fraction, end: Fraction) -> u64 {
+    let first = div_floor(i128::from(*start.numer()) * 8, i128::from(*start.denom())) + 1;
+    let stop = div_ceil(i128::from(*end.numer()) * 8, i128::from(*end.denom()));
+    u64::try_from((stop - first).max(0)).unwrap_or(u64::MAX)
 }
 
 fn events_equal(a: &Event, b: &Event) -> bool {

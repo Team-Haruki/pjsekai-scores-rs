@@ -6,22 +6,25 @@ use crate::meta::Meta;
 use crate::notes::directional::Directional;
 use crate::notes::event::Event;
 use crate::notes::slide::Slide;
-use crate::notes::tap::Tap;
+use crate::notes::tap::{Tap, TapType};
 use crate::notes::{NoteBase, NoteData};
 
 // Pre-compiled regex patterns
 static RE_META: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#(\w+)\s+(.*)$").unwrap());
 static RE_SCORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#(\w+):\s*(.*)$").unwrap());
-static RE_EVENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{3})02$").unwrap());
+static RE_EVENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{3})02$").unwrap());
 static RE_BPM_DEF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^BPM(..)$").unwrap());
-static RE_BPM_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{3})08$").unwrap());
+static RE_BPM_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{3})08$").unwrap());
 static RE_TIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^TIL(..)$").unwrap());
 static RE_SPEED_ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+)'(\d+):([^\s,]+)").unwrap());
-static RE_TAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{3})1(.)$").unwrap());
-static RE_SLIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{3})3(.)(.)$").unwrap());
-static RE_DIRECTIONAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{3})5(.)$").unwrap());
-static RE_DECO_SLIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{3})9(.)(.)$").unwrap());
+static RE_TAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{3})1([0-9a-z])$").unwrap());
+static RE_SLIDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]{3})3([0-9a-z])([0-9a-fA-F])$").unwrap());
+static RE_DIRECTIONAL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]{3})5([0-9a-z])$").unwrap());
+static RE_DECO_SLIDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]{3})9([0-9a-z])([0-9a-fA-F])$").unwrap());
 static RE_TICKS_PER_BEAT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^"ticks_per_beat\s+(\d+)"$"#).unwrap());
 
@@ -110,7 +113,7 @@ fn base36_two(s: &str) -> i32 {
 /// Parse score data into (beat_fraction, two-char data) pairs
 fn parse_score_data(data: &str) -> Vec<(Fraction, [char; 2])> {
     fn pairs<T: Copy + Into<char>>(items: &[T]) -> Vec<(Fraction, [char; 2])> {
-        let len = items.len() as i64;
+        let cells = items.len().div_ceil(2) as i64;
         items
             .as_chunks::<2>()
             .0
@@ -118,10 +121,11 @@ fn parse_score_data(data: &str) -> Vec<(Fraction, [char; 2])> {
             .enumerate()
             .map(|(i, pair)| (i, [pair[0].into(), pair[1].into()]))
             .filter(|(_, pair)| *pair != ['0', '0'])
-            .map(|(i, pair)| (Fraction::new(2 * i as i64, len), pair))
+            .map(|(i, pair)| (Fraction::new(i as i64, cells), pair))
             .collect()
     }
 
+    let data = data.trim_matches('"');
     if data.is_ascii() {
         pairs(data.as_bytes())
     } else {
@@ -269,6 +273,7 @@ impl Line {
         if self.header == "REQUEST" {
             if let Some(caps) = RE_TICKS_PER_BEAT.captures(&self.data)
                 && let Ok(tpb) = caps[1].parse::<i32>()
+                && tpb > 0
             {
                 return vec![ParsedItem::TicksPerBeat(TicksPerBeat(tpb))];
             }
@@ -305,23 +310,28 @@ impl Line {
                 let Some(bar_num) = header_bar(&[*d0, *d1, *d2]) else {
                     return Vec::new();
                 };
-                let lane = |lane: &u8| base36_char(char::from(*lane));
                 match kind {
-                    [b'0', b'2'] => {
-                        let bar_length: i64 = self.data.trim().parse().unwrap_or(4);
-                        vec![ParsedItem::Event(
-                            Event::new(Fraction::from_integer(bar_num))
-                                .with_bar_length(Fraction::from_integer(bar_length)),
-                        )]
-                    }
+                    [b'0', b'2'] => parse_bar_length(bar_num, &self.data),
                     [b'0', b'8'] => parse_bpm_references(bar_num, &self.data),
-                    [b'1', x] => parse_note_items(bar_num, lane(x), &self.data, ScoreNoteKind::Tap),
-                    [b'5', x] => {
-                        parse_note_items(bar_num, lane(x), &self.data, ScoreNoteKind::Directional)
-                    }
-                    [slide @ (b'3' | b'9'), x, channel] => parse_note_items(
+                    [b'1', x @ (b'0'..=b'9' | b'a'..=b'z')] => parse_note_items(
                         bar_num,
-                        lane(x),
+                        base36_char(char::from(*x)),
+                        &self.data,
+                        ScoreNoteKind::Tap,
+                    ),
+                    [b'5', x @ (b'0'..=b'9' | b'a'..=b'z')] => parse_note_items(
+                        bar_num,
+                        base36_char(char::from(*x)),
+                        &self.data,
+                        ScoreNoteKind::Directional,
+                    ),
+                    [
+                        slide @ (b'3' | b'9'),
+                        x @ (b'0'..=b'9' | b'a'..=b'z'),
+                        channel @ (b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'),
+                    ] => parse_note_items(
+                        bar_num,
+                        base36_char(char::from(*x)),
                         &self.data,
                         ScoreNoteKind::Slide {
                             channel: base36_char(char::from(*channel)),
@@ -338,11 +348,7 @@ impl Line {
     fn parse_score_by_regex(&self) -> Vec<ParsedItem> {
         if let Some(caps) = RE_EVENT.captures(&self.header) {
             let bar: i64 = caps[1].parse().unwrap_or(0);
-            let bar_length: i64 = self.data.trim().parse().unwrap_or(4);
-            return vec![ParsedItem::Event(
-                Event::new(Fraction::from_integer(bar))
-                    .with_bar_length(Fraction::from_integer(bar_length)),
-            )];
+            return parse_bar_length(bar, &self.data);
         }
 
         if let Some(caps) = RE_BPM_DEF.captures(&self.header) {
@@ -417,6 +423,22 @@ enum ScoreNoteKind {
     Directional,
 }
 
+fn parse_bar_length(bar: i64, data: &str) -> Vec<ParsedItem> {
+    // Bound both beats per bar and its reciprocal (used by TIL). Limiting
+    // decimal precision also keeps the numerator below 2^30, leaving room
+    // for the 60 seconds/minute factor and all 1000 numbered SUS bars.
+    let length = data
+        .trim_matches('"')
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (1.0 / 1024.0..=1024.0).contains(v))
+        .map(|v| Fraction::from_f64(v).limit_denominator(1_000_000))
+        .unwrap_or_else(|| Fraction::from_integer(4));
+    vec![ParsedItem::Event(
+        Event::new(Fraction::from_integer(bar)).with_bar_length(length),
+    )]
+}
+
 fn parse_bpm_references(bar_num: i64, data: &str) -> Vec<ParsedItem> {
     parse_score_data(data)
         .into_iter()
@@ -446,21 +468,31 @@ fn parse_speed_definition(id: i32, raw_data: &str) -> SpeedDefinition {
 fn parse_note_items(bar_num: i64, lane: i32, data: &str, kind: ScoreNoteKind) -> Vec<ParsedItem> {
     parse_score_data(data)
         .into_iter()
-        .map(|(beat, data)| {
-            // The type and the width are the first two bytes of the pair: the
-            // second byte is a digit only after an ASCII first character.
-            let note_type = base36_char(data[0]);
-            let width = if data[0].is_ascii() {
-                base36_char(data[1])
-            } else {
-                0
-            };
-            let base = NoteBase::new(
-                Fraction::from_integer(bar_num) + beat,
-                lane,
-                width,
-                note_type,
-            );
+        .filter_map(|(beat, [code, width])| {
+            let note_type = code.to_digit(10)? as i32;
+            let bar = Fraction::from_integer(bar_num) + beat;
+            // Event channels are dispatched before note geometry is checked.
+            if matches!(kind, ScoreNoteKind::Tap) {
+                let text = match (lane, TapType::from_i32(note_type)?) {
+                    (15, TapType::Tap) => Some("FEVER CHANCE!"),
+                    (15, TapType::Critical) => Some("SUPER FEVER!!"),
+                    (15, _) => return None,
+                    (_, TapType::Skill) => Some("SKILL"),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    return Some(ParsedItem::Event(Event::new(bar).with_text(text.into())));
+                }
+            }
+            if !matches!(width, '1'..='9' | 'a'..='e') {
+                return None;
+            }
+            let width = base36_char(width);
+            // Arena lanes retain the SUS offset of two.
+            if !(2..=13).contains(&lane) || lane + width > 14 {
+                return None;
+            }
+            let base = NoteBase::new(bar, lane, width, note_type);
             let note = match kind {
                 ScoreNoteKind::Tap => NoteData::Tap(base, Tap),
                 ScoreNoteKind::Slide {
@@ -469,7 +501,7 @@ fn parse_note_items(bar_num: i64, lane: i32, data: &str, kind: ScoreNoteKind) ->
                 } => NoteData::Slide(base, Slide::new(channel, decoration)),
                 ScoreNoteKind::Directional => NoteData::Directional(base, Directional::new()),
             };
-            ParsedItem::Note(note)
+            Some(ParsedItem::Note(note))
         })
         .collect()
 }
@@ -521,6 +553,25 @@ mod tests {
         "#MEASUREHS 00",
         "#00002: 4",
         "#00002:4",
+        "#00002:3.5",
+        "#00002:4.000",
+        "#00002:0.25",
+        "#00002:1e300",
+        "#00002:20000000000000000",
+        "#0011f:112141",
+        "#00212:31405100",
+        "#0031d:1112",
+        "#0041a:1A1e",
+        "#0053a0:1222",
+        "#0053aA:1222",
+        "#0059bf:12325222",
+        "#0059bF:1222",
+        "#0053aG:1222",
+        "#0059bH:1222",
+        "#0053Aa:1222",
+        "#0059BF:1222",
+        "#0065a:112131415161",
+        "#0071A:41",
         "#00002:   ",
         "#00002:\u{3000}3",
         "#0000２: 4",
@@ -602,7 +653,7 @@ mod tests {
         };
         assert_eq!(
             pairs("001400a"),
-            vec![(Fraction::new(2, 7), "14".to_string())]
+            vec![(Fraction::new(1, 4), "14".to_string())]
         );
         assert_eq!(
             pairs("1４00２2"),

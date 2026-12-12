@@ -1,5 +1,5 @@
 use num::rational::Ratio;
-use num::{One, Signed, Zero};
+use num::{CheckedAdd, CheckedDiv, One, Signed, Zero};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -90,6 +90,14 @@ impl Fraction {
 
     pub fn to_f64(&self) -> f64 {
         *self.0.numer() as f64 / *self.0.denom() as f64
+    }
+
+    pub(crate) fn checked_add(self, rhs: Self) -> Option<Self> {
+        self.0.checked_add(&rhs.0).map(Self)
+    }
+
+    pub(crate) fn checked_div(self, rhs: Self) -> Option<Self> {
+        self.0.checked_div(&rhs.0).map(Self)
     }
 
     pub fn floor(&self) -> i64 {

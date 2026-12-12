@@ -1255,7 +1255,7 @@ impl Drawing {
         }
     }
 
-    fn get_bezier_coordinates(
+    pub(crate) fn get_bezier_coordinates(
         &self,
         score: &mut Score,
         arena: &[NoteData],
@@ -1273,12 +1273,6 @@ impl Drawing {
             + cfg.time_padding as f64;
 
         let curve_direction = slide_curve_direction(slide_0, arena);
-        let ease_in = matches!(curve_direction, Some(DirectionalType::Down));
-        let ease_out = matches!(
-            curve_direction,
-            Some(DirectionalType::LowerLeft | DirectionalType::LowerRight)
-        );
-
         let is_decoration = slide_0.as_slide().map(|s| s.decoration).unwrap_or(false);
         let spp = if is_decoration {
             0.0
@@ -1297,23 +1291,31 @@ impl Drawing {
             + cfg.lane_padding as f64
             + spp;
 
-        let mid_y = (y_0 + y_1) / 2.0;
-
-        let left = [
-            (l0_x, y_0),
-            (l0_x, if ease_in { mid_y } else { y_0 }),
-            (l1_x, if ease_out { mid_y } else { y_1 }),
-            (l1_x, y_1),
-        ];
-
-        let right = [
-            (r0_x, y_0),
-            (r0_x, if ease_in { mid_y } else { y_0 }),
-            (r1_x, if ease_out { mid_y } else { y_1 }),
-            (r1_x, y_1),
-        ];
-
-        (left, right)
+        // The quadratic control point holds the centre at the start (ease
+        // in) or end (ease out). Its width is the mean of the endpoint
+        // widths, so the width varies linearly even when the centre eases.
+        let centre = match curve_direction {
+            Some(DirectionalType::EaseIn) => (l0_x + r0_x) / 2.0,
+            Some(DirectionalType::EaseOut | DirectionalType::EaseOutAlt) => (l1_x + r1_x) / 2.0,
+            _ => {
+                let straight = |a, b| [(a, y_0), (a, y_0), (b, y_1), (b, y_1)];
+                return (straight(l0_x, l1_x), straight(r0_x, r1_x));
+            }
+        };
+        let half_width = (r0_x - l0_x + r1_x - l1_x) / 4.0;
+        // Elevate each quadratic to a cubic with time linear in the parameter.
+        let edge = |x0, x1, control| {
+            [
+                (x0, y_0),
+                ((x0 + 2.0 * control) / 3.0, (2.0 * y_0 + y_1) / 3.0),
+                ((x1 + 2.0 * control) / 3.0, (y_0 + 2.0 * y_1) / 3.0),
+                (x1, y_1),
+            ]
+        };
+        (
+            edge(l0_x, l1_x, centre - half_width),
+            edge(r0_x, r1_x, centre + half_width),
+        )
     }
 
     fn write_note_image(
@@ -1778,7 +1780,10 @@ fn note_image_number(note: &NoteData, arena: &[NoteData]) -> i32 {
     if is_directional_end { 3 } else { 1 }
 }
 
-fn next_slide_path_node(arena: &[NoteData], start_idx: NoteIdx) -> (NoteIdx, Vec<NoteIdx>) {
+pub(crate) fn next_slide_path_node(
+    arena: &[NoteData],
+    start_idx: NoteIdx,
+) -> (NoteIdx, Vec<NoteIdx>) {
     let mut amongs = Vec::new();
     let mut next_idx = start_idx;
     loop {
@@ -1941,6 +1946,38 @@ fn format_g(v: f64) -> String {
             format!("{m}e+{exp:02}")
         } else {
             format!("{m}e-{:02}", -exp)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eased_cubics_have_quadratic_centres_and_linear_width_in_time() {
+        let drawing = Drawing::new(None, None, false, None, None, None);
+        for code in [2, 5, 6] {
+            let mut score = Score::parse(&format!("#000320:12\n#00052:{code}2\n#001380:24"));
+            let arena = score.notes.clone();
+            let [start, end] = score.active_notes[..] else {
+                panic!("expected two endpoints")
+            };
+            let (left, right) =
+                drawing.get_bezier_coordinates(&mut score, &arena, start, end, Fraction::one());
+            for t in [0.25, 0.5, 0.75] {
+                let y = left[0].1 + (left[3].1 - left[0].1) * t;
+                let l = binary_solution_for_x(y, &left);
+                let r = binary_solution_for_x(y, &right);
+                let eased = if code == 2 { t * t } else { t * (2.0 - t) };
+                // Centres at lanes 1 and 8. The path is inset on both edges.
+                let centre = drawing.config.lane_padding as f64
+                    + drawing.config.lane_width as f64 * (1.0 + 7.0 * eased);
+                let width = drawing.config.lane_width as f64 * (2.0 + 2.0 * t)
+                    + 2.0 * drawing.config.slide_path_padding;
+                assert!(((l + r) / 2.0 - centre).abs() < 1e-9);
+                assert!((r - l - width).abs() < 1e-9);
+            }
         }
     }
 }

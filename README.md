@@ -8,6 +8,7 @@ Project SEKAI score (`.sus`) parser, SVG chart renderer, and direct PNG/JPEG ren
 ## Features
 
 - Parses `.sus` score files and Project SEKAI custom chart JSON
+- Counts game judgments, including automatic long-hold ticks
 - Generates SVG chart images with full note rendering (Tap / Directional / Slide)
 - Generates PNG/JPEG chart images directly, without SVG rasterization, on a pure-Rust renderer (tiny-skia + skrifa) that reproduces the Linux Skia output of earlier releases
 - Honors CSS `font-family` in image output, with custom font files/directories for CJK and JP fonts
@@ -16,6 +17,21 @@ Project SEKAI score (`.sus`) parser, SVG chart renderer, and direct PNG/JPEG ren
 - Skill/Fever cover overlay support
 - Dual distribution: **Rust crate** and **Python wheel** (via PyO3)
 - Python 3.13 / 3.14t (free-threaded) compatible
+
+## Note and combo counts
+
+| Count | Rust | Python | WebAssembly |
+|---|---|---|---|
+| Active objects | `score.active_notes.len()` | `score.note_count()` | `score.noteCount` |
+| Judgments | `score.combo_count()` | `score.combo_count()` | `score.comboCount` |
+
+Active objects include the individual nodes of slides, guides and hidden notes. Attached modifiers and automatic hold ticks are excluded. The combo count includes playable taps, flicks, traces, slide endpoints and visible relays. Each completed hold also earns one judgment at every eighth of a bar strictly between its endpoints, even when a relay occupies the same position. A one-bar hold with just a visible head and end has **2 active objects and 9 judgments**.
+
+Rust returns a `u64` combo count, exposed as an `int` in Python. The count saturates at `2^64 - 1`. WebAssembly exposes `comboCount` as a JavaScript `number`. The getter throws if the count exceeds `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), so it never returns a rounded value.
+
+For `.sus`, cells at the same time and lane merge in file order before slides are linked. The first cell sets the width and the last explicit slide channel wins. Guides merge separately and never score. Standalone skip markers and skill or fever events add no judgments. Slide and guide channel IDs accept a single hexadecimal digit in either case. Lane and width letters must be lowercase. Invalid lanes and widths are dropped.
+
+Both counts use the current score. After a rebase, hold ticks follow the new bar grid. Custom chart JSON keeps its explicit note connections.
 
 ## Performance
 
@@ -144,6 +160,7 @@ use pjsekai_scores_rs::{Score, Drawing};
 fn main() {
     let mut score = Score::open("master.sus").expect("failed to open score");
     score.meta.title = Some("Song Title".to_string());
+    println!("{} judgments", score.combo_count());
 
     let mut drawing = Drawing::new(
         Some("https://asset3.pjsekai.moe/live/note/custom01".to_string()),
@@ -259,6 +276,7 @@ await init();
 const svg = scoreToSvg(susOrJsonText);
 
 const score = Score.load(susOrJsonText);
+console.log(score.noteCount, score.comboCount);
 const drawing = new Drawing();
 drawing.setNoteHost("/live/note/custom01");
 drawing.setGenerator("My Web Preview");
@@ -309,7 +327,8 @@ score.title()        # -> str | None
 score.artist()       # -> str | None
 score.difficulty()   # -> str | None
 score.playlevel()    # -> str | None
-score.note_count()   # -> int
+score.note_count()   # active objects, including guide and hidden nodes
+score.combo_count()  # judgments, including automatic hold ticks
 score.event_count()  # -> int
 
 meta = score.meta
