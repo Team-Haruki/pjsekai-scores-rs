@@ -50,11 +50,16 @@ impl WasmScore {
         self.inner.active_notes.len() as u32
     }
 
-    /// Judgeable notes, including automatic hold ticks. The JavaScript number
-    /// is exact through 2^53 and may round larger counts.
+    /// Judgeable notes, including automatic hold ticks. Throws when the count
+    /// exceeds `Number.MAX_SAFE_INTEGER`, which a JavaScript number cannot hold exactly.
     #[wasm_bindgen(getter, js_name = comboCount)]
-    pub fn combo_count(&self) -> f64 {
-        self.inner.combo_count() as f64
+    pub fn combo_count(&self) -> Result<f64, JsError> {
+        let count = self.inner.combo_count();
+        exact_js_number(count).ok_or_else(|| {
+            JsError::new(&format!(
+                "Combo count {count} exceeds Number.MAX_SAFE_INTEGER"
+            ))
+        })
     }
 
     #[wasm_bindgen(getter, js_name = eventCount)]
@@ -418,4 +423,27 @@ fn fraction_to_json(fraction: Fraction) -> Value {
         "numerator": *fraction.numer(),
         "denominator": *fraction.denom(),
     })
+}
+
+/// `Number.MAX_SAFE_INTEGER`: every integer up to it has an exact `f64`.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+fn exact_js_number(count: u64) -> Option<f64> {
+    (count <= MAX_SAFE_INTEGER).then_some(count as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combo_counts_beyond_safe_integers_are_rejected() {
+        assert_eq!(exact_js_number(4_294_967_297), Some(4_294_967_297.0));
+        assert_eq!(
+            exact_js_number(MAX_SAFE_INTEGER),
+            Some(9_007_199_254_740_991.0)
+        );
+        assert_eq!(exact_js_number(MAX_SAFE_INTEGER + 1), None);
+        assert_eq!(exact_js_number(9_223_372_036_854_775_811), None);
+    }
 }

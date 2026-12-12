@@ -408,8 +408,8 @@ fn wasm_counts_use_the_linked_score() {
     let score =
         pjsekai_scores_rs::wasm::WasmScore::from_sus(include_str!("fixtures/two_slides.sus"));
     assert_eq!(score.note_count(), 3);
-    assert_eq!(score.combo_count(), 10.0);
+    assert_eq!(score.combo_count().ok(), Some(10.0));
     let score =
         pjsekai_scores_rs::wasm::WasmScore::from_json(&json_hold(0, 2_147_483_648)).unwrap();
-    assert_eq!(score.combo_count(), 4_294_967_297.0);
+    assert_eq!(score.combo_count().ok(), Some(4_294_967_297.0));
 }

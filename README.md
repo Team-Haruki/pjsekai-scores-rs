@@ -27,7 +27,7 @@ Project SEKAI score (`.sus`) parser, SVG chart renderer, and direct PNG/JPEG ren
 
 Active objects include the individual nodes of slides, guides and hidden notes. Attached modifiers and automatic hold ticks are excluded. The combo count includes playable taps, flicks, traces, slide endpoints and visible relays. Each completed hold also earns one judgment at every eighth of a bar strictly between its endpoints, even when a relay occupies the same position. A one-bar hold with just a visible head and end has **2 active objects and 9 judgments**.
 
-Rust returns a `u64` combo count, exposed as an `int` in Python. The count saturates at `2^64 - 1`. WebAssembly exposes `comboCount` as a JavaScript `number` (`f64`), exact through `2^53`. Larger counts may round.
+Rust returns a `u64` combo count, exposed as an `int` in Python. The count saturates at `2^64 - 1`. WebAssembly exposes `comboCount` as a JavaScript `number`. The getter throws if the count exceeds `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), so it never returns a rounded value.
 
 For `.sus`, cells at the same time and lane merge in file order before slides are linked. The first cell sets the width and the last explicit slide channel wins. Guides merge separately and never score. Standalone skip markers and skill or fever events add no judgments. Slide and guide channel IDs accept a single hexadecimal digit in either case. Lane and width letters must be lowercase. Invalid lanes and widths are dropped.
 
