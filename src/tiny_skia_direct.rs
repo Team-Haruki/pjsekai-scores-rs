@@ -28,7 +28,7 @@ use tiny_skia::{Color, PathBuilder, Pixmap, PixmapMut};
 use self::canvas::{Canvas, ClippedImage, Image, Paint, PaintStyle, Rect};
 use self::text::{Font, FontStyle, Typeface, Unichar};
 
-use crate::drawing::{CoverObject, Drawing, DrawingConfig};
+use crate::drawing::{CoverObject, Drawing, DrawingConfig, next_slide_path_node};
 use crate::fraction::Fraction;
 use crate::lyric::Lyric;
 use crate::notes::directional::DirectionalType;
@@ -1397,15 +1397,10 @@ impl<'a> DirectRenderer<'a> {
             if slide.next_idx == NO_NOTE {
                 break;
             }
-            let (next_idx, relay_amongs) = skia_next_slide_path_node(arena, slide.next_idx);
-            let (left, right) = bezier_coordinates(
-                &self.drawing.config,
-                score,
-                arena,
-                current_idx,
-                next_idx,
-                bar_stop,
-            );
+            let (next_idx, relay_amongs) = next_slide_path_node(arena, slide.next_idx);
+            let (left, right) =
+                self.drawing
+                    .get_bezier_coordinates(score, arena, current_idx, next_idx, bar_stop);
             self.push_skia_slide_amongs(
                 score,
                 arena,
@@ -2811,32 +2806,6 @@ fn following_skia_visible_slide_path_node(
         .flatten()
 }
 
-fn skia_slide_curve_direction(note: &NoteData, arena: &[NoteData]) -> Option<DirectionalType> {
-    let directional_idx = note.as_slide()?.directional_idx;
-    (directional_idx != NO_NOTE)
-        .then(|| DirectionalType::from_i32(arena[directional_idx].note_type()))
-        .flatten()
-}
-
-fn skia_next_slide_path_node(arena: &[NoteData], start_idx: NoteIdx) -> (NoteIdx, Vec<NoteIdx>) {
-    let mut relay_amongs = Vec::new();
-    let mut next_idx = start_idx;
-    loop {
-        let note_type = arena[next_idx].note_type();
-        if matches!(SlideType::from_i32(note_type), Some(SlideType::Relay)) {
-            relay_amongs.push(next_idx);
-        }
-        let Some(slide) = arena[next_idx].as_slide() else {
-            break;
-        };
-        if slide.is_path(note_type) || slide.next_idx == NO_NOTE {
-            break;
-        }
-        next_idx = slide.next_idx;
-    }
-    (next_idx, relay_amongs)
-}
-
 fn slide_paint_style(
     decoration: bool,
     critical: bool,
@@ -2868,60 +2837,6 @@ fn note_visible(
     }
     note.as_slide()
         .is_some_and(|slide| skia_slide_visible(slide.head_idx, arena, bar_start_f, bar_stop_f))
-}
-
-fn bezier_coordinates(
-    cfg: &DrawingConfig,
-    score: &mut Score,
-    arena: &[NoteData],
-    idx0: NoteIdx,
-    idx1: NoteIdx,
-    bar_stop: Fraction,
-) -> (BezierPoints, BezierPoints) {
-    let slide_0 = &arena[idx0];
-    let slide_1 = &arena[idx1];
-    let y_0 = cfg.time_height * score.get_time_delta_f64(slide_0.bar(), bar_stop)
-        + cfg.time_padding as f64;
-    let y_1 = cfg.time_height * score.get_time_delta_f64(slide_1.bar(), bar_stop)
-        + cfg.time_padding as f64;
-
-    let curve_direction = skia_slide_curve_direction(slide_0, arena);
-    let ease_in = matches!(curve_direction, Some(DirectionalType::Down));
-    let ease_out = matches!(
-        curve_direction,
-        Some(DirectionalType::LowerLeft | DirectionalType::LowerRight)
-    );
-
-    let is_decoration = slide_0.as_slide().map(|s| s.decoration).unwrap_or(false);
-    let spp = if is_decoration {
-        0.0
-    } else {
-        cfg.slide_path_padding
-    };
-    let l0_x = cfg.lane_width as f64 * (slide_0.lane() - 2) as f64 + cfg.lane_padding as f64 - spp;
-    let l1_x = cfg.lane_width as f64 * (slide_1.lane() - 2) as f64 + cfg.lane_padding as f64 - spp;
-    let r0_x = cfg.lane_width as f64 * (slide_0.lane() - 2 + slide_0.width()) as f64
-        + cfg.lane_padding as f64
-        + spp;
-    let r1_x = cfg.lane_width as f64 * (slide_1.lane() - 2 + slide_1.width()) as f64
-        + cfg.lane_padding as f64
-        + spp;
-    let mid_y = (y_0 + y_1) / 2.0;
-
-    (
-        [
-            (l0_x, y_0),
-            (l0_x, if ease_in { mid_y } else { y_0 }),
-            (l1_x, if ease_out { mid_y } else { y_1 }),
-            (l1_x, y_1),
-        ],
-        [
-            (r0_x, y_0),
-            (r0_x, if ease_in { mid_y } else { y_0 }),
-            (r1_x, if ease_out { mid_y } else { y_1 }),
-            (r1_x, y_1),
-        ],
-    )
 }
 
 fn binary_solution_for_x(y: f64, curve: &BezierPoints) -> f64 {

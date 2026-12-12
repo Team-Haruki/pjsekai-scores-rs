@@ -44,9 +44,16 @@ impl WasmScore {
         }
     }
 
+    /// Active note objects, including guides and hidden nodes, excluding automatic ticks.
     #[wasm_bindgen(getter, js_name = noteCount)]
     pub fn note_count(&self) -> u32 {
         self.inner.active_notes.len() as u32
+    }
+
+    /// Judgeable notes, including automatic hold ticks.
+    #[wasm_bindgen(getter, js_name = comboCount)]
+    pub fn combo_count(&self) -> u32 {
+        self.inner.combo_count() as u32
     }
 
     #[wasm_bindgen(getter, js_name = eventCount)]

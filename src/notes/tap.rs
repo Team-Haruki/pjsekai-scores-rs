@@ -1,10 +1,12 @@
-/// Tap note types matching Python's TapType IntEnum
+/// SUS channel 1 cell codes, including non-playable markers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum TapType {
     Tap = 1,
     Critical = 2,
+    #[deprecated(note = "use TapType::Skip for the relay skip marker")]
     Flick = 3,
+    #[deprecated(note = "use TapType::Skill for the skill event")]
     Damage = 4,
     Trend = 5,
     CriticalTrend = 6,
@@ -12,13 +14,18 @@ pub enum TapType {
     CriticalCancel = 8,
 }
 
+// Keep the original variants for users who import them directly.
+#[allow(deprecated, non_upper_case_globals)]
 impl TapType {
+    pub const Skip: Self = Self::Flick;
+    pub const Skill: Self = Self::Damage;
+
     pub fn from_i32(v: i32) -> Option<TapType> {
         match v {
             1 => Some(TapType::Tap),
             2 => Some(TapType::Critical),
-            3 => Some(TapType::Flick),
-            4 => Some(TapType::Damage),
+            3 => Some(TapType::Skip),
+            4 => Some(TapType::Skill),
             5 => Some(TapType::Trend),
             6 => Some(TapType::CriticalTrend),
             7 => Some(TapType::Cancel),
