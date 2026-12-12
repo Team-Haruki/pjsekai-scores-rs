@@ -750,7 +750,7 @@ fn base_connected_attachments(
     }
     if slide_type == SlideType::Relay as i32 && is_visible_relay_attachment(note) {
         return (
-            builder.push_attached_tap(note, output_note, TapType::Flick as i32),
+            builder.push_attached_tap(note, output_note, TapType::Skip as i32),
             NO_NOTE,
         );
     }
@@ -964,8 +964,8 @@ fn direction_to_directional(direction: i32) -> i32 {
 
 fn line_type_to_directional(line_type: i32) -> i32 {
     match line_type {
-        1 => DirectionalType::LowerLeft as i32,
-        2 => DirectionalType::Down as i32,
+        1 => DirectionalType::EaseOut as i32,
+        2 => DirectionalType::EaseIn as i32,
         _ => 0,
     }
 }

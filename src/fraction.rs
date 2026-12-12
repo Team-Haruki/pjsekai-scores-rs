@@ -1,12 +1,67 @@
 use num::rational::Ratio;
-use num::{One, Signed, Zero};
+use num::{CheckedAdd, CheckedDiv, One, Signed, Zero};
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// A rational number type for bar positions, matching Python's `fractions.Fraction`.
 /// Uses i64 internally which is sufficient for all bar/beat calculations.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// The ratio is always in lowest terms (every constructor and operator of
+/// `Ratio` used here reduces), so equality and hashing look at the two
+/// integers and ordering is one cross-multiplication. `Ratio`'s own `Ord` and
+/// `Hash` allow for unreduced values with a loop of divisions each, which
+/// showed up in parsing and rendering profiles.
+///
+/// The denominator is positive, with one exception: `i64::MIN` cannot change
+/// sign, so a release build stores `1 / i64::MIN` as `-1 / i64::MIN` (a debug
+/// build panics on the overflow). Ordering allows for that sign.
+#[derive(Clone, Copy)]
 pub struct Fraction(Ratio<i64>);
+
+impl PartialEq for Fraction {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.numer() == other.0.numer() && self.0.denom() == other.0.denom()
+    }
+}
+
+impl Eq for Fraction {}
+
+impl Ord for Fraction {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (denom, other_denom) = (*self.0.denom(), *other.0.denom());
+        if denom == other_denom && denom > 0 {
+            return self.0.numer().cmp(other.0.numer());
+        }
+        // The terms with a positive denominator; `i128` holds them and their
+        // products whatever the `i64`s are.
+        let terms = |numer: i64, denom: i64| {
+            let (numer, denom) = (i128::from(numer), i128::from(denom));
+            if denom < 0 {
+                (-numer, -denom)
+            } else {
+                (numer, denom)
+            }
+        };
+        let (numer, denom) = terms(*self.0.numer(), denom);
+        let (other_numer, other_denom) = terms(*other.0.numer(), other_denom);
+        (numer * other_denom).cmp(&(other_numer * denom))
+    }
+}
+
+impl PartialOrd for Fraction {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for Fraction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.numer().hash(state);
+        self.0.denom().hash(state);
+    }
+}
 
 impl Fraction {
     pub fn new(numer: i64, denom: i64) -> Self {
@@ -35,6 +90,14 @@ impl Fraction {
 
     pub fn to_f64(&self) -> f64 {
         *self.0.numer() as f64 / *self.0.denom() as f64
+    }
+
+    pub(crate) fn checked_add(self, rhs: Self) -> Option<Self> {
+        self.0.checked_add(&rhs.0).map(Self)
+    }
+
+    pub(crate) fn checked_div(self, rhs: Self) -> Option<Self> {
+        self.0.checked_div(&rhs.0).map(Self)
     }
 
     pub fn floor(&self) -> i64 {
@@ -234,6 +297,68 @@ impl Sub<i64> for Fraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ordering_allows_for_the_denominator_that_cannot_change_sign() {
+        // What a release build stores for `Fraction::new(1, i64::MIN)`: 2^-63.
+        let tiny = Fraction(Ratio::new_raw(-1, i64::MIN));
+        let zero = Fraction::zero();
+        let above = Fraction::new(1, i64::MAX);
+        assert_eq!(tiny.cmp(&zero), Ordering::Greater);
+        assert_eq!(zero.cmp(&tiny), Ordering::Less);
+        assert_eq!(tiny.cmp(&above), Ordering::Less);
+        assert_eq!(above.cmp(&tiny), Ordering::Greater);
+        assert_eq!(tiny.cmp(&tiny), Ordering::Equal);
+        assert_eq!(
+            tiny.cmp(&Fraction(Ratio::new_raw(-3, i64::MIN))),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn test_ordering_equality_and_hash_match_ratio() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let values: Vec<(i64, i64)> = vec![
+            (0, 1),
+            (1, 2),
+            (2, 4),
+            (-1, 2),
+            (1, -2),
+            (7, 3),
+            (-7, 3),
+            (14, 6),
+            (1, 3),
+            (i64::MAX, 2),
+            (i64::MIN + 1, 3),
+            (i64::MAX - 1, i64::MAX),
+            (3, 1),
+            (-3, 1),
+        ];
+        let hash = |value: &Fraction| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        for &(an, ad) in &values {
+            for &(bn, bd) in &values {
+                let (a, b) = (Fraction::new(an, ad), Fraction::new(bn, bd));
+                let (ra, rb) = (Ratio::new(an, ad), Ratio::new(bn, bd));
+                assert_eq!(a.cmp(&b), ra.cmp(&rb), "{an}/{ad} vs {bn}/{bd}");
+                assert_eq!(a == b, ra == rb, "{an}/{ad} vs {bn}/{bd}");
+                if a == b {
+                    assert_eq!(hash(&a), hash(&b), "{an}/{ad} vs {bn}/{bd}");
+                }
+            }
+        }
+        // Results of arithmetic are reduced as well.
+        let sum = Fraction::new(1, 6) + Fraction::new(1, 3);
+        assert_eq!(sum, Fraction::new(1, 2));
+        assert_eq!(hash(&sum), hash(&Fraction::new(2, 4)));
+        assert_eq!(Fraction::from_f64(0.5), Fraction::new(1, 2));
+        assert_eq!(Fraction::new(-3, 4).abs(), Fraction::new(3, 4));
+        assert_eq!(-Fraction::new(3, 4), Fraction::new(3, -4));
+    }
 
     #[test]
     fn test_display() {

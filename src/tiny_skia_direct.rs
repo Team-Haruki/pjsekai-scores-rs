@@ -15,6 +15,7 @@ mod raster;
 mod system_fonts;
 mod text;
 
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -24,10 +25,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tiny_skia::{Color, PathBuilder, Pixmap, PixmapMut};
 
-use self::canvas::{Canvas, Image, Paint, PaintStyle, Rect};
+use self::canvas::{Canvas, ClippedImage, Image, Paint, PaintStyle, Rect};
 use self::text::{Font, FontStyle, Typeface, Unichar};
 
-use crate::drawing::{CoverObject, Drawing, DrawingConfig};
+use crate::drawing::{CoverObject, Drawing, DrawingConfig, next_slide_path_node};
 use crate::fraction::Fraction;
 use crate::lyric::Lyric;
 use crate::notes::directional::DirectionalType;
@@ -49,7 +50,6 @@ static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
 const NOTE_ASSET_CACHE_MAX_ENTRIES: usize = 4;
 static NOTE_ASSET_CACHE: LazyLock<Mutex<HashMap<NoteAssetsKey, Arc<NoteAssets>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static WORKER_THREADS: OnceLock<usize> = OnceLock::new();
 /// Recently drawn jackets, decoded (most recent last); at most this many.
 const JACKET_CACHE_MAX_ENTRIES: usize = 8;
 static JACKET_CACHE: LazyLock<Mutex<Vec<(FontFileKey, Image)>>> =
@@ -181,7 +181,7 @@ impl fmt::Display for SkiaDirectError {
             SkiaDirectError::InvalidSize => f.write_str("chart has an invalid raster size"),
             SkiaDirectError::Surface => f.write_str("failed to create tiny-skia raster pixmap"),
             SkiaDirectError::RenderWorker => {
-                f.write_str("tiny-skia segment render worker panicked")
+                f.write_str("tiny-skia render worker panicked or could not be started")
             }
             SkiaDirectError::Io { path, source } => {
                 write!(f, "failed to read image asset {}: {source}", path.display())
@@ -262,6 +262,15 @@ pub fn score_to_skia_image_with_stats(
     lyric: Option<&Lyric>,
     format: SkiaImageFormat,
 ) -> Result<SkiaImageOutput, SkiaDirectError> {
+    render_pool()?.install(|| render_image(drawing, score, lyric, format))
+}
+
+fn render_image(
+    drawing: &mut Drawing,
+    score: &mut Score,
+    lyric: Option<&Lyric>,
+    format: SkiaImageFormat,
+) -> Result<SkiaImageOutput, SkiaDirectError> {
     let total_started = Instant::now();
     let prepared = prepare_render(drawing, score)?;
     let setup_started = Instant::now();
@@ -318,6 +327,14 @@ pub fn score_to_skia_image_with_stats(
 }
 
 pub fn score_to_skia_raster(
+    drawing: &mut Drawing,
+    score: &mut Score,
+    lyric: Option<&Lyric>,
+) -> Result<SkiaRasterOutput, SkiaDirectError> {
+    render_pool()?.install(|| render_raster(drawing, score, lyric))
+}
+
+fn render_raster(
     drawing: &mut Drawing,
     score: &mut Score,
     lyric: Option<&Lyric>,
@@ -557,6 +574,76 @@ impl<'a> DirectRenderer<'a> {
         layout: &Layout,
     ) -> Result<(), SkiaDirectError> {
         let cfg = &self.drawing.config;
+        let notes_snapshot = score.notes.clone();
+        let render_index = RenderIndex::new(&score.active_notes, &notes_snapshot);
+        let mut x_offset = 0.0;
+        if renders_segment_rasters(layout) {
+            // The page chrome is drawn on this thread while the workers render
+            // the segments; the segments are composited over it afterwards.
+            let score: &Score = score;
+            let segment_rasters = self.render_segment_rasters(
+                score,
+                lyric,
+                layout,
+                &notes_snapshot,
+                &render_index,
+                || self.draw_page_chrome(canvas, score, layout),
+            )?;
+            let mut images = Vec::with_capacity(segment_rasters.len());
+            for (segment, raster) in layout.segments.iter().zip(&segment_rasters) {
+                let x = x_offset + cfg.lane_padding as f64;
+                let y = layout.max_height - segment.height + cfg.time_padding as f64;
+                images.push(ClippedImage {
+                    image: &raster.image,
+                    dst: rect(x, y, raster.width as f64, raster.height as f64),
+                    clip: Rect::from_xywh(
+                        as_f32(x),
+                        as_f32(y),
+                        as_f32(segment.width),
+                        as_f32(segment.height),
+                    ),
+                    opaque: raster.opaque,
+                });
+                x_offset += segment.width;
+            }
+            canvas.draw_images_clipped(&images);
+        } else {
+            self.draw_page_chrome(canvas, score, layout)?;
+            for segment in &layout.segments {
+                let y_offset = layout.max_height - segment.height + cfg.time_padding as f64;
+                canvas.save();
+                canvas.clip_rect(Rect::from_xywh(
+                    as_f32(x_offset + cfg.lane_padding as f64),
+                    as_f32(y_offset),
+                    as_f32(segment.width),
+                    as_f32(segment.height),
+                ));
+                canvas.translate((as_f32(x_offset + cfg.lane_padding as f64), as_f32(y_offset)));
+                self.draw_segment(
+                    canvas,
+                    score,
+                    lyric,
+                    segment,
+                    &notes_snapshot,
+                    &render_index,
+                );
+                canvas.restore();
+                x_offset += segment.width;
+            }
+        }
+        debug_assert!((x_offset - layout.total_width).abs() < 0.001);
+        Ok(())
+    }
+
+    /// Everything on the page but the segments: background, meta area, jacket,
+    /// title and subtitle.
+    fn draw_page_chrome(
+        &self,
+        canvas: &mut Canvas<'_>,
+        score: &Score,
+        layout: &Layout,
+    ) -> Result<(), SkiaDirectError> {
+        let cfg = &self.drawing.config;
         canvas.clear(self.color("background", RGBA::WHITE).to_color());
 
         self.draw_rect(
@@ -648,57 +735,11 @@ impl<'a> DirectRenderer<'a> {
             TextDefaults::new(RGBA::BLACK, 48.0, 700),
             TextAnchor::Start,
         );
-
-        let notes_snapshot = score.notes.clone();
-        let render_index = RenderIndex::new(&score.active_notes, &notes_snapshot);
-        let mut x_offset = 0.0;
-        if should_render_segments_parallel(layout) {
-            let segment_rasters = self.render_segment_rasters(
-                &*score,
-                lyric,
-                layout,
-                &notes_snapshot,
-                &render_index,
-            )?;
-            for (segment, raster) in layout.segments.iter().zip(&segment_rasters) {
-                let y_offset = layout.max_height - segment.height + cfg.time_padding as f64;
-                draw_segment_image(
-                    canvas,
-                    raster,
-                    x_offset + cfg.lane_padding as f64,
-                    y_offset,
-                    segment.width,
-                    segment.height,
-                )?;
-                x_offset += segment.width;
-            }
-        } else {
-            for segment in &layout.segments {
-                let y_offset = layout.max_height - segment.height + cfg.time_padding as f64;
-                canvas.save();
-                canvas.clip_rect(Rect::from_xywh(
-                    as_f32(x_offset + cfg.lane_padding as f64),
-                    as_f32(y_offset),
-                    as_f32(segment.width),
-                    as_f32(segment.height),
-                ));
-                canvas.translate((as_f32(x_offset + cfg.lane_padding as f64), as_f32(y_offset)));
-                self.draw_segment(
-                    canvas,
-                    score,
-                    lyric,
-                    segment,
-                    &notes_snapshot,
-                    &render_index,
-                );
-                canvas.restore();
-                x_offset += segment.width;
-            }
-        }
-        debug_assert!((x_offset - layout.total_width).abs() < 0.001);
         Ok(())
     }
 
+    /// Renders every segment on the worker pool; `while_rendering` runs
+    /// alongside. A segment that panics is `SkiaDirectError::RenderWorker`.
     fn render_segment_rasters(
         &self,
         score: &Score,
@@ -706,61 +747,44 @@ impl<'a> DirectRenderer<'a> {
         layout: &Layout,
         notes_snapshot: &[NoteData],
         render_index: &RenderIndex,
+        while_rendering: impl FnOnce() -> Result<(), SkiaDirectError> + Send,
     ) -> Result<Vec<SegmentRaster>, SkiaDirectError> {
         if layout.segments.is_empty() {
+            while_rendering()?;
             return Ok(Vec::new());
         }
 
-        std::thread::scope(|scope| {
-            let drawing = self.drawing;
-            let worker_count = worker_threads().min(layout.segments.len());
-            let chunk_size = layout.segments.len().div_ceil(worker_count);
-            let handles: Vec<_> = layout
+        let drawing = self.drawing;
+        let render = || {
+            layout
                 .segments
-                .chunks(chunk_size)
-                .enumerate()
-                .map(|(chunk_idx, segments)| {
-                    let start_idx = chunk_idx * chunk_size;
-                    let styles = self.styles.clone();
-                    let note_assets = Arc::clone(&self.note_assets);
-                    let custom_typefaces = self.custom_typefaces.clone();
-                    scope.spawn(move || {
-                        let renderer = DirectRenderer {
-                            drawing,
-                            styles,
-                            custom_typefaces,
-                            note_assets,
-                            font_cache: Mutex::new(HashMap::new()),
-                        };
-                        let mut rasters = Vec::with_capacity(segments.len());
-                        for (offset, segment) in segments.iter().enumerate() {
-                            rasters.push((
-                                start_idx + offset,
-                                renderer.render_segment_raster(
-                                    score,
-                                    lyric,
-                                    segment,
-                                    notes_snapshot,
-                                    render_index,
-                                )?,
-                            ));
-                        }
-                        Ok::<_, SkiaDirectError>(rasters)
-                    })
-                })
-                .collect();
-            let mut rasters = Vec::new();
-            rasters.resize_with(layout.segments.len(), || None);
-            for handle in handles {
-                for (idx, raster) in handle.join().map_err(|_| SkiaDirectError::RenderWorker)?? {
-                    rasters[idx] = Some(raster);
-                }
-            }
-            rasters
-                .into_iter()
-                .map(|raster| raster.ok_or(SkiaDirectError::Surface))
-                .collect()
-        })
+                .par_iter()
+                .map_init(
+                    || DirectRenderer {
+                        drawing,
+                        styles: self.styles.clone(),
+                        custom_typefaces: self.custom_typefaces.clone(),
+                        note_assets: Arc::clone(&self.note_assets),
+                        font_cache: Mutex::new(HashMap::new()),
+                    },
+                    |renderer, segment| {
+                        catch_panic(|| {
+                            renderer.render_segment_raster(
+                                score,
+                                lyric,
+                                segment,
+                                notes_snapshot,
+                                render_index,
+                            )
+                        })
+                        .unwrap_or(Err(SkiaDirectError::RenderWorker))
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let (while_rendering, rasters) = rayon::join(while_rendering, render);
+        while_rendering?;
+        rasters
     }
 
     fn render_segment_raster(
@@ -789,10 +813,17 @@ impl<'a> DirectRenderer<'a> {
             render_index,
         );
 
+        let opaque = surface
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 255);
         Ok(SegmentRaster {
             width,
             height,
             image: Arc::new(surface),
+            opaque,
         })
     }
 
@@ -1366,15 +1397,10 @@ impl<'a> DirectRenderer<'a> {
             if slide.next_idx == NO_NOTE {
                 break;
             }
-            let (next_idx, relay_amongs) = skia_next_slide_path_node(arena, slide.next_idx);
-            let (left, right) = bezier_coordinates(
-                &self.drawing.config,
-                score,
-                arena,
-                current_idx,
-                next_idx,
-                bar_stop,
-            );
+            let (next_idx, relay_amongs) = next_slide_path_node(arena, slide.next_idx);
+            let (left, right) =
+                self.drawing
+                    .get_bezier_coordinates(score, arena, current_idx, next_idx, bar_stop);
             self.push_skia_slide_amongs(
                 score,
                 arena,
@@ -2009,6 +2035,8 @@ struct SegmentRaster {
     width: i32,
     height: i32,
     image: Image,
+    /// Every pixel is opaque (the usual case: the background fills the segment).
+    opaque: bool,
 }
 
 struct RenderIndex {
@@ -2155,29 +2183,15 @@ impl NoteAssets {
 
     fn decode(cfg: &DrawingConfig, paths: &[(String, PathBuf)]) -> Self {
         // Decoding the ~40 sprites with the pure-Rust `png` crate runs in parallel.
-        let workers = worker_threads().clamp(1, 8);
-        let chunk_size = paths.len().div_ceil(workers).max(1);
-        let images: HashMap<String, Image> = std::thread::scope(|scope| {
-            let handles: Vec<_> = paths
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .filter_map(|(name, path)| {
-                                let bytes = fs::read(path).ok()?;
-                                let image = codec::decode_image(&bytes)?;
-                                Some((name.clone(), Arc::new(image)))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().unwrap_or_default())
-                .collect()
-        });
+        // A sprite that fails to decode, even by a panic, is left out.
+        let images: HashMap<String, Image> = paths
+            .par_iter()
+            .filter_map(|(name, path)| {
+                let bytes = fs::read(path).ok()?;
+                let image = catch_panic(|| codec::decode_image(&bytes))??;
+                Some((name.clone(), Arc::new(image)))
+            })
+            .collect();
 
         let mut sliced_notes = HashMap::new();
         let note_height = cfg.lane_width as f64 / 64.0 * 56.0 * 2.0;
@@ -2437,8 +2451,13 @@ fn note_asset_path(cfg: &DrawingConfig, name: &str) -> Option<PathBuf> {
     if path.exists() { Some(path) } else { None }
 }
 
-fn should_render_segments_parallel(layout: &Layout) -> bool {
-    layout.segments.len() > 1 && worker_threads() > 1
+/// Whether the segments are drawn into rasters of their own and composited,
+/// rather than straight onto the page. The two ways place text and edges a
+/// fraction of a pixel apart, so the choice follows from the chart alone: not
+/// from the size of the pool, with which the pixels would change from one
+/// machine to the next. A pool of one thread renders the rasters in turn.
+fn renders_segment_rasters(layout: &Layout) -> bool {
+    layout.segments.len() > 1
 }
 
 #[cfg(feature = "system-fonts")]
@@ -2475,14 +2494,52 @@ fn system_default_typeface(_: FontStyle, _: &[Unichar]) -> Option<Typeface> {
     None
 }
 
-/// `available_parallelism`, read once: on Linux it parses cgroup files, which is
-/// not free on a per-draw path.
+/// The worker pool every render of the process runs in, started by the first
+/// one (`RAYON_NUM_THREADS` sizes it; the default is `available_parallelism`).
+/// A thread per segment and per band, as before 0.6.1, spent more time creating
+/// threads than drawing once several renders ran at the same time.
+///
+/// The pool belongs to the process that started it: threads do not exist in a
+/// forked child, where a render would wait on them forever, so a child starts
+/// a pool of its own. That is also why this is not rayon's global pool.
+///
+/// `SkiaDirectError::RenderWorker` if the threads cannot be started.
+fn render_pool() -> Result<Arc<rayon::ThreadPool>, SkiaDirectError> {
+    static POOL: Mutex<Option<(u32, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+
+    let process = std::process::id();
+    let mut pool = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((owner, threads)) = pool.as_ref()
+        && *owner == process
+    {
+        return Ok(Arc::clone(threads));
+    }
+    let threads = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .thread_name(|index| format!("pjs-render-{index}"))
+            .build()
+            .map_err(|_| SkiaDirectError::RenderWorker)?,
+    );
+    if let Some((_, inherited)) = pool.replace((process, Arc::clone(&threads))) {
+        // Left over from the parent of a fork, and never dropped: it has no
+        // threads to shut down here, and a shutdown would take locks that the
+        // parent's threads may have held when the process was forked.
+        let _inherited = std::mem::ManuallyDrop::new(inherited);
+    }
+    Ok(threads)
+}
+
+/// Threads of the pool the current render runs in.
 fn worker_threads() -> usize {
-    *WORKER_THREADS.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(|threads| threads.get())
-            .unwrap_or(1)
-    })
+    rayon::current_num_threads()
+}
+
+/// `f()`, or `None` if it panics: a task on the pool must not take the render
+/// that waits for it down with a panic of its own.
+fn catch_panic<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
 fn segment_score(source: &Score) -> Score {
@@ -2495,33 +2552,6 @@ fn segment_score(source: &Score) -> Score {
         time_cache: HashMap::new(),
         time_f64_cache: HashMap::new(),
     }
-}
-
-fn draw_segment_image(
-    canvas: &mut Canvas<'_>,
-    raster: &SegmentRaster,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-) -> Result<(), SkiaDirectError> {
-    canvas.save();
-    canvas.clip_rect(Rect::from_xywh(
-        as_f32(x),
-        as_f32(y),
-        as_f32(width),
-        as_f32(height),
-    ));
-    draw_image(
-        canvas,
-        &raster.image,
-        x,
-        y,
-        raster.width as f64,
-        raster.height as f64,
-    );
-    canvas.restore();
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -2776,32 +2806,6 @@ fn following_skia_visible_slide_path_node(
         .flatten()
 }
 
-fn skia_slide_curve_direction(note: &NoteData, arena: &[NoteData]) -> Option<DirectionalType> {
-    let directional_idx = note.as_slide()?.directional_idx;
-    (directional_idx != NO_NOTE)
-        .then(|| DirectionalType::from_i32(arena[directional_idx].note_type()))
-        .flatten()
-}
-
-fn skia_next_slide_path_node(arena: &[NoteData], start_idx: NoteIdx) -> (NoteIdx, Vec<NoteIdx>) {
-    let mut relay_amongs = Vec::new();
-    let mut next_idx = start_idx;
-    loop {
-        let note_type = arena[next_idx].note_type();
-        if matches!(SlideType::from_i32(note_type), Some(SlideType::Relay)) {
-            relay_amongs.push(next_idx);
-        }
-        let Some(slide) = arena[next_idx].as_slide() else {
-            break;
-        };
-        if slide.is_path(note_type) || slide.next_idx == NO_NOTE {
-            break;
-        }
-        next_idx = slide.next_idx;
-    }
-    (next_idx, relay_amongs)
-}
-
 fn slide_paint_style(
     decoration: bool,
     critical: bool,
@@ -2833,60 +2837,6 @@ fn note_visible(
     }
     note.as_slide()
         .is_some_and(|slide| skia_slide_visible(slide.head_idx, arena, bar_start_f, bar_stop_f))
-}
-
-fn bezier_coordinates(
-    cfg: &DrawingConfig,
-    score: &mut Score,
-    arena: &[NoteData],
-    idx0: NoteIdx,
-    idx1: NoteIdx,
-    bar_stop: Fraction,
-) -> (BezierPoints, BezierPoints) {
-    let slide_0 = &arena[idx0];
-    let slide_1 = &arena[idx1];
-    let y_0 = cfg.time_height * score.get_time_delta_f64(slide_0.bar(), bar_stop)
-        + cfg.time_padding as f64;
-    let y_1 = cfg.time_height * score.get_time_delta_f64(slide_1.bar(), bar_stop)
-        + cfg.time_padding as f64;
-
-    let curve_direction = skia_slide_curve_direction(slide_0, arena);
-    let ease_in = matches!(curve_direction, Some(DirectionalType::Down));
-    let ease_out = matches!(
-        curve_direction,
-        Some(DirectionalType::LowerLeft | DirectionalType::LowerRight)
-    );
-
-    let is_decoration = slide_0.as_slide().map(|s| s.decoration).unwrap_or(false);
-    let spp = if is_decoration {
-        0.0
-    } else {
-        cfg.slide_path_padding
-    };
-    let l0_x = cfg.lane_width as f64 * (slide_0.lane() - 2) as f64 + cfg.lane_padding as f64 - spp;
-    let l1_x = cfg.lane_width as f64 * (slide_1.lane() - 2) as f64 + cfg.lane_padding as f64 - spp;
-    let r0_x = cfg.lane_width as f64 * (slide_0.lane() - 2 + slide_0.width()) as f64
-        + cfg.lane_padding as f64
-        + spp;
-    let r1_x = cfg.lane_width as f64 * (slide_1.lane() - 2 + slide_1.width()) as f64
-        + cfg.lane_padding as f64
-        + spp;
-    let mid_y = (y_0 + y_1) / 2.0;
-
-    (
-        [
-            (l0_x, y_0),
-            (l0_x, if ease_in { mid_y } else { y_0 }),
-            (l1_x, if ease_out { mid_y } else { y_1 }),
-            (l1_x, y_1),
-        ],
-        [
-            (r0_x, y_0),
-            (r0_x, if ease_in { mid_y } else { y_0 }),
-            (r1_x, if ease_out { mid_y } else { y_1 }),
-            (r1_x, y_1),
-        ],
-    )
 }
 
 fn binary_solution_for_x(y: f64, curve: &BezierPoints) -> f64 {
@@ -3834,6 +3784,12 @@ mod tests {
     use crate::Drawing;
     use crate::score_json::parse_score_json;
     use tiny_skia::{Color, Pixmap};
+
+    #[test]
+    fn pool_task_panics_are_caught() {
+        assert_eq!(super::catch_panic(|| 7), Some(7));
+        assert_eq!(super::catch_panic(|| -> u8 { panic!("task panic") }), None);
+    }
 
     #[test]
     fn png_round_trips_unpremultiplied_rgba_pixels() {

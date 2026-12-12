@@ -8,6 +8,7 @@ Project SEKAI score (`.sus`) parser, SVG chart renderer, and direct PNG/JPEG ren
 ## Features
 
 - Parses `.sus` score files and Project SEKAI custom chart JSON
+- Counts game judgments, including automatic long-hold ticks
 - Generates SVG chart images with full note rendering (Tap / Directional / Slide)
 - Generates PNG/JPEG chart images directly, without SVG rasterization, on a pure-Rust renderer (tiny-skia + skrifa) that reproduces the Linux Skia output of earlier releases
 - Honors CSS `font-family` in image output, with custom font files/directories for CJK and JP fonts
@@ -16,6 +17,21 @@ Project SEKAI score (`.sus`) parser, SVG chart renderer, and direct PNG/JPEG ren
 - Skill/Fever cover overlay support
 - Dual distribution: **Rust crate** and **Python wheel** (via PyO3)
 - Python 3.13 / 3.14t (free-threaded) compatible
+
+## Note and combo counts
+
+| Count | Rust | Python | WebAssembly |
+|---|---|---|---|
+| Active objects | `score.active_notes.len()` | `score.note_count()` | `score.noteCount` |
+| Judgments | `score.combo_count()` | `score.combo_count()` | `score.comboCount` |
+
+Active objects include the individual nodes of slides, guides and hidden notes. Attached modifiers and automatic hold ticks are excluded. The combo count includes playable taps, flicks, traces, slide endpoints and visible relays. Each completed hold also earns one judgment at every eighth of a bar strictly between its endpoints, even when a relay occupies the same position. A one-bar hold with just a visible head and end has **2 active objects and 9 judgments**.
+
+Rust returns a `u64` combo count, exposed as an `int` in Python. The count saturates at `2^64 - 1`. WebAssembly exposes `comboCount` as a JavaScript `number`. The getter throws if the count exceeds `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), so it never returns a rounded value.
+
+For `.sus`, cells at the same time and lane merge in file order before slides are linked. The first cell sets the width and the last explicit slide channel wins. Guides merge separately and never score. Standalone skip markers and skill or fever events add no judgments. Slide and guide channel IDs accept a single hexadecimal digit in either case. Lane and width letters must be lowercase. Invalid lanes and widths are dropped.
+
+Both counts use the current score. After a rebase, hold ticks follow the new bar grid. Custom chart JSON keeps its explicit note connections.
 
 ## Performance
 
@@ -144,6 +160,7 @@ use pjsekai_scores_rs::{Score, Drawing};
 fn main() {
     let mut score = Score::open("master.sus").expect("failed to open score");
     score.meta.title = Some("Song Title".to_string());
+    println!("{} judgments", score.combo_count());
 
     let mut drawing = Drawing::new(
         Some("https://asset3.pjsekai.moe/live/note/custom01".to_string()),
@@ -192,7 +209,7 @@ Everything is pure Rust: no C/C++ toolchain, no Skia download and no FreeType, f
 
 | Feature | Default | What it adds |
 |---|---|---|
-| `image` | no | PNG/JPEG/raster output (tiny-skia, skrifa, png with zlib-rs, zune-jpeg, mozjpeg-rs); the PyPI wheels and the release CLI binaries include it |
+| `image` | no | PNG/JPEG/raster output (tiny-skia, skrifa, png and flate2 with zlib-rs, zune-jpeg, mozjpeg-rs, rayon); the PyPI wheels and the release CLI binaries include it |
 | `cli` | no | The `pjsekai-scores-rs` binary and its `clap` dependency; the library itself never needs clap |
 | `system-fonts` | no | With `image`: CSS font families that are not in `font_paths` / `font_dirs` resolve from the system fonts (fontdb) |
 | `python` | no | PyO3 bindings (the PyPI wheels use `python` + `image`) |
@@ -259,6 +276,7 @@ await init();
 const svg = scoreToSvg(susOrJsonText);
 
 const score = Score.load(susOrJsonText);
+console.log(score.noteCount, score.comboCount);
 const drawing = new Drawing();
 drawing.setNoteHost("/live/note/custom01");
 drawing.setGenerator("My Web Preview");
@@ -309,7 +327,8 @@ score.title()        # -> str | None
 score.artist()       # -> str | None
 score.difficulty()   # -> str | None
 score.playlevel()    # -> str | None
-score.note_count()   # -> int
+score.note_count()   # active objects, including guide and hidden nodes
+score.combo_count()  # judgments, including automatic hold ticks
 score.event_count()  # -> int
 
 meta = score.meta
@@ -537,7 +556,7 @@ pjsekai-scores-rs/
     ├── lib.rs          # Crate root + PyO3 module registration
     ├── fraction.rs     # Exact rational arithmetic (wraps num::Rational64)
     ├── meta.rs         # Score metadata (title, artist, difficulty, …)
-    ├── line.rs         # .sus format line parser (LazyLock regexes, base36)
+    ├── line.rs         # .sus format line parser (ASCII fast paths, regex fallback, base36)
     ├── score.rs        # Score struct + 3-pass note linking + timing
     ├── score_json.rs   # Project SEKAI custom chart JSON parser
     ├── lyric.rs        # Lyric / Word structs + parser
@@ -563,8 +582,9 @@ pjsekai-scores-rs/
 - The opt-in `image` feature enables direct PNG/JPEG output and `Drawing.raster()` on a pure-Rust renderer: tiny-skia for pixels, skrifa for fonts. It emulates what Skia rasterized on Linux (analytic anti-aliasing, FreeType-style glyph masks), so output stays close to the Skia renderer it replaced in 0.6.0. It needs no C/C++ toolchain and no system libraries, and builds as a static musl binary. Its raster is always `rgba8888` premultiplied, and the Python module reports the renderer in `pjsekai_scores_rs.RASTER_BACKEND` (`"tiny-skia"`). Set `PJSEKAI_SCORES_TINY_SKIA_HINTING=0` to draw unhinted glyph outlines.
 - Text uses the fonts from `font_paths` / `font_dirs` (CLI `--font-path` / `--font-dir`). The `system-fonts` feature (`--features image,system-fonts`, or `cli,image,system-fonts` for the CLI; not in the PyPI wheels or release binaries) also resolves other CSS families, including generic ones such as `sans-serif`, from the system fonts via fontdb, scanned once per process on first use. Without registered fonts and without `system-fonts`, rendering fails with a "no fonts to draw text with" error instead of drawing a chart without text.
 - Image output parses CSS colors, font sizes, font weights, and `font-family`.
-- `--perf` reports render, layout, setup, draw, encode, copy, write, and total timings. PNG encoding is lossless and can be much slower than JPEG on large charts.
-- PNG output uses the `png` crate (Up filter, zlib-rs deflate level 2); JPEG output uses mozjpeg-rs in its libjpeg-turbo-compatible mode. Set `PJSEKAI_SCORES_PROFILE=1` to log per-render phase timings.
+- `--perf` reports render, layout, setup, draw, encode, copy, write, and total timings. PNG encoding is lossless and deflates the page in bands on the render thread pool; JPEG encoding runs on one thread and takes longer on large charts.
+- PNG output uses the Up filter and zlib-rs deflate level 2, deflated in parallel bands (the bytes do not depend on the machine or the thread count); JPEG output uses mozjpeg-rs in its libjpeg-turbo-compatible mode. Set `PJSEKAI_SCORES_PROFILE=1` to log per-render phase timings.
+- Image rendering runs on one thread pool (rayon) shared by every render in the process; `RAYON_NUM_THREADS` sizes it (default: all cores); the pixels and the encoded bytes do not depend on it. A process forked after rendering gets a pool of its own on its first render; do not fork while a render is running.
 - `Drawing.raster()` renders directly into a read-only native N32 buffer. It is intended for in-process consumers that can compose the pixels without an intermediate PNG encode/decode cycle.
 - All `#[pyclass]` types are `Send + Sync` (no `Rc`/`RefCell`), satisfying Python 3.13t / 3.14t free-threaded requirements.
 - The default CSS theme is embedded at compile time via `include_str!` — no runtime file lookup required. To use another theme from `css/`, pass it as a custom stylesheet (CLI `--css`, Python `style_sheet=`); it is appended after the default theme.

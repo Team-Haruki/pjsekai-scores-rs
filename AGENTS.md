@@ -6,7 +6,7 @@ Guidance for AI coding agents working on this codebase.
 
 A Rust rewrite of [pjsekai/scores](https://gitlab.com/pjsekai/scores) — a `.sus` / Project SEKAI custom chart parser, SVG chart renderer, and direct PNG/JPEG renderer (pure Rust: tiny-skia + skrifa). It ships as a **Rust crate**, **CLI**, and **Python extension wheel** (PyO3/maturin).
 
-The original Python implementation lives at `../scores/` and is the reference for correctness. Do not modify it.
+The JP game client (`Sekai.SUS.Converter`) is the reference for `.sus` semantics. Its Python port `sus_convert.py` specifies how cells merge, slides link and combo ticks are counted. The original Python project at `../scores/` remains the reference for layout and rendering style. Do not modify it.
 
 ---
 
@@ -27,6 +27,8 @@ cargo test --features cli                     # SVG-only CLI
 cargo test --features cli,image               # golden crops need Linux + DejaVu Sans
 cargo test --features cli,image,system-fonts
 cargo test <test_name>                        # single test
+# Set PJSEKAI_SCORES_CHARTS_DIR and PJSEKAI_SCORES_MUSIC_DIFFICULTIES for the local JP catalog
+cargo test --offline --test catalog -- --ignored --nocapture
 cargo clippy --all-targets -- -D warnings     # CI requires clean (default features)
 cargo clippy --all-targets --features image -- -D warnings                      # CI requires clean
 cargo clippy --all-targets --features cli -- -D warnings                        # CI requires clean
@@ -68,8 +70,9 @@ src/
 ├── lib.rs          Crate root; registers PyO3 module under `python` feature
 ├── fraction.rs     Exact rational arithmetic (num::Rational64 wrapper)
 ├── meta.rs         Score metadata struct
-├── line.rs         .sus format line parser (LazyLock regexes, base36 decode)
-├── score.rs        Score + 3-pass note-linking + get_time() timing engine
+├── line.rs         .sus format line parser (ASCII fast paths, LazyLock regexes as the fallback, base36 decode)
+├── score.rs        Score, combo_count() and get_time() timing engine
+├── score/sus.rs    SUS cell promotion, same-position merge and slide linking
 ├── score_json.rs   Project SEKAI custom chart JSON parser (serde_json → Score)
 ├── lyric.rs        Lyric/Word parser
 ├── rebase.rs       BPM/timing rebase transformation
@@ -86,6 +89,8 @@ src/
     └── event.rs        Event (BPM / bar-length / speed / text)
 tests/
 ├── core_flows.rs   Parser, timing, rebase and SVG flows
+├── sus_game_model.rs   SUS semantics and rendering regressions from fixtures/
+├── catalog.rs      Opt-in combo check against musicDifficulties.json
 ├── image_render.rs Raster/PNG/JPEG output and the golden crops (feature `image`)
 └── golden/         Linux Skia crops of the synthetic test chart
 python/skia-image-shim/  Deprecated `pjsekai-scores-rs-skia-image` package: metadata only, depends on `pjsekai-scores-rs>=0.6.0`
@@ -110,22 +115,33 @@ The `wasm` feature is independent from `python` and `image`; build it with just 
 ### Arena pattern for notes
 Notes are stored in `Vec<NoteData>` on `Score`. Cross-references (slide head/tail/next) use `NoteIdx = usize` with `NO_NOTE = usize::MAX`. This avoids Rust's circular reference restrictions without `Rc`/`RefCell`.
 
-### 3-pass note linking (score.rs)
-1. Parse all raw `.sus` lines → flat `Vec<NoteData>`
-2. Group slide notes by channel; link `head → body → tail` chains
-3. Link tap-like notes to their adjacent tick events
+### SUS notes and counts
+- Slide and guide channel IDs accept one hexadecimal digit (`0-9a-fA-F`). The client parses the long-note number with `Int32.Parse(s, NumberStyles.HexNumber)` (style 515). Lane and width letters stay lowercase. Dropping channels beyond `f`, such as the `G` and `H` guides in 0783 master, is inferred from the hex parser's range. The client's handling of those lines has not been observed.
+- `Score::init_notes` stably orders cells by the client's float32 bar-position key. Merge by time and lane in file order, separately for normal notes and guides. Keep the first width and skip flag. A later explicit channel replaces the earlier one, including channel zero.
+- Link the merged cells once. A normal relay without a head is dropped and an unmatched end stands alone. Relay critical comes from the head. Guide styling can inherit critical and ease at the same position without consuming the normal note. After linking, stably sort only `active_notes` by exact `Fraction` bar because distinct bars can share a float32 key.
+- Tap codes 3 and 4 mean skip and skill. Directional codes 2 and 5/6 set ease-in and ease-out. Keep the deprecated variant names importable. Dispatch skill and `1f` fever cells before validating note bounds. Resolve TIL ticks using the bar length in effect after reading all signatures.
+- Rendering and `Score::combo_count()` share the linked arena. Python `note_count()` and wasm `noteCount` count active objects including guides and hidden nodes. Python `combo_count()` and wasm `comboCount` count judgments plus the internal eighth-bar grid of every completed hold. Never insert those automatic ticks into the rendering list.
+- Compute hold grid bounds in `i128` and saturate the total at `u64::MAX`. Rust returns `u64`, Python returns `int`, and wasm exposes a JavaScript `number` (`f64`, exact through `2^53`).
+- The ignored catalog test reads `<musicId padded to four digits>_01/<musicDifficulty>.txt` for each row of the supplied master and compares against `totalNoteCount`.
 
-### `pub init_notes()` / `pub init_events()`
-These are called by `rebase.rs` after rebuilding note/event vectors. They must remain `pub`.
+### `.sus` line parsing (line.rs)
+A line whose header is ASCII is split and dispatched by hand (`split_ascii_line`, the byte patterns in `parse_score`); the regexes cost most of the parse time. A line with a non-ASCII character where the header or its delimiter would be, or with a line feed in its data, goes through the regexes (`Line::new_by_regex`, `parse_score_by_regex`), which remain the definition of the format. Change both paths together: the tests in `line.rs` compare them line by line, including malformed and non-ASCII input.
 
-### `pub timed_events_cache`
-Accessed directly by `rebase.rs` to pre-compute bar→time mappings without borrowing conflicts.
+### `Fraction` is always reduced
+Every constructor and operator of `Ratio` that `fraction.rs` uses returns lowest terms with a positive denominator (except the denominator `i64::MIN`, which cannot change sign and which `Ord` allows for), so `Fraction` compares by cross-multiplication in `i128` and hashes and equates the two integers. `Ratio`'s own `Ord`/`Hash` loop over divisions to allow for unreduced values and were a visible share of SVG rendering. Never build a `Fraction` from an unreduced ratio (`Ratio::new_raw`).
 
-### Borrow checker in rebase.rs
-`source.active_notes` iteration and `source.get_time()` (mutably populates cache) cannot coexist. Fix: clone `active_notes` and `notes` snapshots first, pre-compute all bar→time values into a `HashMap`, then iterate the snapshot.
+### Rebase and initialization
+Keep `init_notes()`, `init_events()` and `timed_events_cache` public. `Score::init_notes` normalizes raw SUS cells by merging those at the same time and lane. Never call it on an already linked arena, including one built from custom chart JSON. Replaying those notes can merge distinct objects and lose explicit connections.
+
+Rebase copies the linked arena and active indices, retimes every distinct note and attachment position, stably sorts the indices by the new exact bars and calls `init_events()`. A negative BPM can reverse the order.
 
 ### SVG rendering (drawing.rs)
+
+SVG and raster share `Drawing::get_bezier_coordinates` and `next_slide_path_node`. Use exact quadratic easing in time for the centre of a curved segment and interpolate its width linearly. Skip relays sit on the curve and do not bend it.
+
 The SVG output is built directly into a `String` via `std::fmt::Write` — there is no DOM library. Only the default theme (`css/default.css`) is embedded at compile time with `include_str!`; the other files in `css/` (`black`, `white`, `guess`, `color`) are not referenced by the code and are used by passing them as a custom stylesheet (CLI `--css`, Python `style_sheet=`), which is appended after the default theme.
+
+`Drawing::svg` copies the notes once per page and hands the copy to every sentence (rendering fills the score's time caches, so it cannot borrow the notes from it); `render_sentence` decides whether a slide chain shows once per chain (`slide_chains`), not once per note of it.
 
 ### Drawing.svg() borrow order
 `self.build_skill_covers(score)` takes `&mut self`. The `let cfg = &self.config` binding must come **after** this mutable call, not before. Violating this causes E0502.
@@ -147,7 +163,9 @@ Fidelity work is Linux-Skia-specific on purpose, and mostly emulates what Skia a
 - **Text** (`text.rs`): rounded (hinted) advances, glyph origins snapped to 1/4 px on the advance axis (quarter turns are snapped exactly, as `SkMatrix::setRotate` does, so rotated text keeps hinting), skrifa hinting, per-glyph A8 masks in a process-wide strike cache. Regular glyphs are rasterized like FreeType's `ftgrays` (26.6 points, its curve bisection, its coverage rounding); fake bold is Skia's stroke-and-fill path (miter join, `size * lerp(1/24, 1/32)` between 9 and 36 px) through the analytic AA emulation. Masks go through Skia's A8 gamma pre-blend (sRGB, contrast 0.5).
 - **Images**: translate-only image draws use a custom bilinear blit because tiny-skia would switch them to nearest-neighbour.
 
-Fonts: only `font_paths` / `font_dirs`, plus the system fonts through fontdb with the `system-fonts` feature (`system_fonts.rs`, scanned lazily once per process); with neither, rendering returns `SkiaDirectError::NoFonts` rather than silently dropping text. JPEG is mozjpeg-rs in its libjpeg-turbo-compatible mode (one interleaved baseline scan; jpeg-encoder's optimized output was three scans that zune-jpeg misreads). PNG is the `png` crate with the Up filter and zlib-rs deflate level 2: on chart pages it is as fast as the old multithreaded mtpng encoder at a fraction of the CPU, and smaller. Note sprites and recent jackets are decoded once per process (`NOTE_ASSET_CACHE`, `JACKET_CACHE`, keyed by path, modified time and size).
+Fonts: only `font_paths` / `font_dirs`, plus the system fonts through fontdb with the `system-fonts` feature (`system_fonts.rs`, scanned lazily once per process); with neither, rendering returns `SkiaDirectError::NoFonts` rather than silently dropping text. JPEG is mozjpeg-rs in its libjpeg-turbo-compatible mode (one interleaved baseline scan; jpeg-encoder's optimized output was three scans that zune-jpeg misreads). PNG is written by `codec.rs`: the Up filter and zlib-rs deflate level 2 (through flate2), deflated in parallel bands of about 0.5 Mpx that sync flushes join into one zlib stream, as pigz does. The band layout depends on the image size alone, so the bytes are the same on every machine and for every pool size, and the file is within 0.01% of a single stream; the `png` crate still decodes sprites and jackets. Note sprites and recent jackets are decoded once per process (`NOTE_ASSET_CACHE`, `JACKET_CACHE`, keyed by path, modified time and size).
+
+Threads: everything parallel in the renderer runs on one rayon pool (`render_pool()`), shared by all renders of the process and started by the first one. The two entry points (`score_to_skia_image_with_stats`, `score_to_skia_raster`) `install` it around the whole render, so keep parallel code reachable only through them. Its tasks are the segments (each drawn into its own pixmap while the calling task draws the page background, jacket and titles), the page fill and the segment composite in row bands of at least 1 Mpx (`BAND_MIN_PIXELS`), the PNG bands and sprite decoding. Up to 0.6.0 a render spawned about a hundred threads, and 16 concurrent renders on 64 cores kept only some 13 of them busy; measure changes here with several renders running at once as well as alone. A segment task that panics, or a pool whose threads cannot be started, is `SkiaDirectError::RenderWorker`. `RAYON_NUM_THREADS` sizes the pool. A chart of more than one segment always goes through the segment rasters and the composite, also on a pool of one thread: drawing straight onto the page (as a chart of one segment does) places text and edges a fraction of a pixel apart, and up to 0.6.0 single-core machines drew every chart that way, so their pixels differed from everyone else's. Never choose a drawing path by the number of threads. Do not hold a lock across a call that enters the pool: a worker that waits there runs other tasks, which may want the same lock. The pool is kept per process id and is not rayon's global pool, because threads do not survive `fork()`: a child forked after the parent has rendered starts its own pool instead of waiting forever for the parent's (`wheel_smoke.py` checks this). Forking while a render is running remains unsupported.
 
 `tests/golden/*.png` are crops of the synthetic test chart as Linux Skia rendered it with DejaVu Sans 2.37 before 0.6.0: the only remaining Skia reference, so keep them. `PJSEKAI_SCORES_UPDATE_GOLDEN=1 cargo test --features image golden` on Linux overwrites them with the current output; do that only for an intended rendering change and say so in the PR. Keep `tests/image_render.rs` green; set `PJSEKAI_SCORES_FIXTURE_DATA` / `PJSEKAI_SCORES_FIXTURE_FONTS` to also run the Drawing API chart fixture.
 
@@ -189,13 +207,15 @@ The `generate-import-lib` PyO3 feature generates a Python import `.lib` at build
 ## Things to avoid
 
 - **Do not add `Rc` or `RefCell`** — breaks free-threaded Python compatibility.
-- **Do not modify `../scores/`** — it is the reference Python implementation.
+- **Do not modify `../scores/`** — it is the layout and rendering style reference.
 - **Do not call `maturin develop` with the 3.14t venv** — it fails; use `maturin build -i python3.14t` then `uv pip install`.
 - **Do not use `r#"..."#`** for strings that embed `href="#` — use `r##"..."##`.
 - **Do not move `let cfg = &self.config`** before the `build_skill_covers()` call in `drawing.rs`.
 - **Do not rename `notes.rs` back to `notes/mod.rs`** — the module root lives at `src/notes.rs`; submodules stay in `src/notes/`.
 - **Do not rely on host-installed fonts for deployed image output** — pass font files or directories; the PyPI wheels have no system-font fallback.
 - **Do not point `font_dirs` at broad asset roots in performance-sensitive services** unless that scan cost is acceptable. Prefer known `font_paths`.
+- **Do not spawn threads per render** in the raster renderer — put the work on the render pool (`par_iter`, `par_chunks_mut`, `rayon::join` under `render_pool().install`).
+- **Do not move the renderer to rayon's global pool** — a child forked after a render would hang on it; `render_pool()` is rebuilt per process.
 - **Do not make `RasterImage` writable** — `Drawing.raster()` is borrowed across free-threaded extension boundaries, so its buffer must remain immutable and alive for the full consumer view.
 
 ---

@@ -5,7 +5,9 @@ one TrueType font from the runner image, because the wheel has no system font fa
 """
 
 import os
+import signal
 import sys
+import warnings
 
 import pjsekai_scores_rs as pjs
 
@@ -88,11 +90,33 @@ def main() -> int:
     assert raster.nbytes == raster.row_bytes * raster.height == view.nbytes
     assert raster.color_type == "rgba8888" and raster.alpha_type == "premul"
 
+    forked = render_in_forked_child(drawing, len(png))
+
     print(
         f"wheel smoke OK with {path}: png {len(png)} B, jpeg {len(jpeg)} B, "
-        f"raster {raster.width}x{raster.height}"
+        f"raster {raster.width}x{raster.height}, forked child: {forked}"
     )
     return 0
+
+
+def render_in_forked_child(drawing, png_size: int) -> str:
+    """A child forked after the parent has rendered renders too.
+
+    The renderer's worker threads do not exist in the child, which has to start
+    its own instead of waiting for them.
+    """
+    if not hasattr(os, "fork"):
+        return "no fork on this platform"
+    with warnings.catch_warnings():
+        # Python warns about forking a process that has (worker) threads.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        signal.alarm(60)  # a child that waits forever is killed instead
+        os._exit(0 if len(drawing.png()) == png_size else 1)
+    _, status = os.waitpid(pid, 0)
+    assert status == 0, f"render in a forked child failed: wait status {status}"
+    return "rendered"
 
 
 if __name__ == "__main__":

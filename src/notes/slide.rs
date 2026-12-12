@@ -45,20 +45,15 @@ impl Slide {
     }
 
     pub fn is_path(&self, note_type: i32) -> bool {
-        if note_type == 0 {
-            return false;
+        // A skip marker is the sole attachment on a skipped relay. Hidden
+        // guide nodes can carry colour without changing their role as anchors.
+        match SlideType::from_i32(note_type) {
+            Some(SlideType::Invisible) if self.decoration => true,
+            Some(SlideType::Relay | SlideType::Invisible) => {
+                self.tap_idx == NO_NOTE || self.directional_idx != NO_NOTE
+            }
+            _ => note_type != 0,
         }
-        if note_type != 3 {
-            return true;
-        }
-        // type == 3 (RELAY)
-        if self.directional_idx != NO_NOTE {
-            return true;
-        }
-        if self.tap_idx == NO_NOTE && self.directional_idx == NO_NOTE {
-            return true;
-        }
-        false
     }
 
     pub fn is_critical(&self, arena: &[NoteData]) -> bool {
