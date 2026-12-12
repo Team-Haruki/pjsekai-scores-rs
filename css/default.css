@@ -51,6 +51,23 @@
     text-anchor: end;
 }
 
+.speed-line-condensed {
+    stroke: #ff33ff;
+    stroke-width: 1;
+    stroke-dasharray: 5 4;
+}
+
+.speed-trend-line {
+    stroke: #ff33ff;
+    stroke-width: 1.5;
+    stroke-opacity: 0.7;
+}
+
+.speed-trend-head {
+    fill: #ff33ff;
+    fill-opacity: 0.7;
+}
+
 .lyric-text {
     font-size: 12px;
     font-family: "ヒラギノ角ゴ Pro W3", "Hiragino Kaku Gothic Pro", Osaka, メイリオ, Meiryo, "ＭＳ Ｐゴシック", "MS PGothic", "ＭＳ ゴシック" , "MS Gothic", "Noto Sans CJK JP", TakaoPGothic, sans-serif;

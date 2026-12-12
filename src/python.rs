@@ -995,6 +995,26 @@ impl PyDrawing {
     fn set_lane_width(&mut self, v: i32) {
         self.inner.config.lane_width = v;
     }
+
+    /// Append the combo reached at each bar line to its bar number.
+    #[getter]
+    fn combo_labels(&self) -> bool {
+        self.inner.config.combo_labels
+    }
+    #[setter]
+    fn set_combo_labels(&mut self, v: bool) {
+        self.inner.config.combo_labels = v;
+    }
+
+    /// Draw dense speed changes as their first and last value joined by an arrow.
+    #[getter]
+    fn condense_speed_trend(&self) -> bool {
+        self.inner.config.condense_speed_trend
+    }
+    #[setter]
+    fn set_condense_speed_trend(&mut self, v: bool) {
+        self.inner.config.condense_speed_trend = v;
+    }
 }
 
 /// Convenience function: parse a score file and generate SVG in one call

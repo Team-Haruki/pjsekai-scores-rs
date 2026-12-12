@@ -97,6 +97,14 @@ struct Args {
     /// Generator name shown in the SVG subtitle
     #[arg(long)]
     generator: Option<String>,
+
+    /// Do not append the combo reached at each bar line to its bar number
+    #[arg(long)]
+    no_combo_labels: bool,
+
+    /// Draw every speed change instead of condensing dense runs into an arrow
+    #[arg(long)]
+    no_speed_trend: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -147,6 +155,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         args.generator,
     );
     drawing.set_note_asset_extension(args.note_asset_extension);
+    drawing.config.combo_labels = !args.no_combo_labels;
+    drawing.config.condense_speed_trend = !args.no_speed_trend;
     drawing.set_font_paths(args.font_paths);
     drawing.set_font_dirs(args.font_dirs);
 
@@ -476,6 +486,8 @@ mod tests {
             perf: false,
             output: output.map(|path| path.to_string_lossy().into_owned()),
             generator: None,
+            no_combo_labels: false,
+            no_speed_trend: false,
         }
     }
 

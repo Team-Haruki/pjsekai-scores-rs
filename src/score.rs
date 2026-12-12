@@ -160,7 +160,42 @@ impl Score {
     /// Guides and hidden nodes do not score, but hidden endpoints still bound holds.
     /// The count saturates at `u64::MAX`.
     pub fn combo_count(&self) -> u64 {
-        let mut count = 0u64;
+        let mut count: u64 = 0;
+        self.for_each_judgment(|judgment| {
+            let n = match judgment {
+                Judgment::Note(_) => 1,
+                Judgment::HoldTicks(ticks) => {
+                    u64::try_from(ticks.end - ticks.start).unwrap_or(u64::MAX)
+                }
+            };
+            count = count.saturating_add(n);
+        });
+        count
+    }
+
+    /// Bar position of every judgment counted by [`Score::combo_count`], in order.
+    /// Hold ticks whose grid index does not fit in `i64` are left out.
+    pub fn combo_bars(&self) -> Vec<Fraction> {
+        let mut bars = Vec::new();
+        self.for_each_judgment(|judgment| match judgment {
+            Judgment::Note(bar) => bars.push(bar),
+            Judgment::HoldTicks(ticks) => bars.extend(
+                ticks
+                    .map_while(|tick| i64::try_from(tick).ok())
+                    .map(|tick| Fraction::new(tick, HOLD_TICK_GRID as i64)),
+            ),
+        });
+        bars.sort_unstable();
+        bars
+    }
+
+    /// Combo reached once every judgment at or before `bar` has been hit, given
+    /// the sorted output of [`Score::combo_bars`].
+    pub fn combo_at(combo_bars: &[Fraction], bar: Fraction) -> usize {
+        combo_bars.partition_point(|&judged| judged <= bar)
+    }
+
+    fn for_each_judgment(&self, mut judge: impl FnMut(Judgment)) {
         for &idx in &self.active_notes {
             let note = &self.notes[idx];
             if let Some(slide) = note.as_slide() {
@@ -171,12 +206,13 @@ impl Score {
                     && let Some(head) = self.notes.get(slide.head_idx)
                 {
                     // A relay on a grid point scores separately from its automatic tick.
-                    count = count.saturating_add(hold_ticks(head.bar(), note.bar()));
+                    judge(Judgment::HoldTicks(hold_tick_range(head.bar(), note.bar())));
                 }
             }
-            count = count.saturating_add(u64::from(!note.is_none(&self.notes)));
+            if !note.is_none(&self.notes) {
+                judge(Judgment::Note(note.bar()));
+            }
         }
-        count
     }
 
     /// Dedup fully-identical consecutive events (matches Python's `_init_events`,
@@ -354,12 +390,27 @@ impl Default for Score {
     }
 }
 
-/// Count eighth-bar grid points strictly inside a hold. Widen before scaling
+/// Automatic hold ticks per bar.
+const HOLD_TICK_GRID: i128 = 8;
+
+/// One scored judgment, or a run of automatic hold ticks given as grid indices.
+enum Judgment {
+    Note(Fraction),
+    HoldTicks(std::ops::Range<i128>),
+}
+
+/// Eighth-bar grid indices strictly inside a hold. Widen before scaling
 /// because even a representable JSON bar can exceed i64 on the grid.
-fn hold_ticks(start: Fraction, end: Fraction) -> u64 {
-    let first = div_floor(i128::from(*start.numer()) * 8, i128::from(*start.denom())) + 1;
-    let stop = div_ceil(i128::from(*end.numer()) * 8, i128::from(*end.denom()));
-    u64::try_from((stop - first).max(0)).unwrap_or(u64::MAX)
+fn hold_tick_range(start: Fraction, end: Fraction) -> std::ops::Range<i128> {
+    let first = div_floor(
+        i128::from(*start.numer()) * HOLD_TICK_GRID,
+        i128::from(*start.denom()),
+    ) + 1;
+    let stop = div_ceil(
+        i128::from(*end.numer()) * HOLD_TICK_GRID,
+        i128::from(*end.denom()),
+    );
+    first..stop.max(first)
 }
 
 fn events_equal(a: &Event, b: &Event) -> bool {

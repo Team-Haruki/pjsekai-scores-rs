@@ -44,6 +44,11 @@ pub struct DrawingConfig {
     pub font_dirs: Vec<String>,
     /// Generator name shown in the SVG subtitle (default: "HarukiBot NEO")
     pub generator: String,
+    /// Append the combo reached at each bar line to its bar number (default: true).
+    pub combo_labels: bool,
+    /// Draw a dense run of speed changes as its first and last value joined by
+    /// an arrow instead of one line per change (default: true).
+    pub condense_speed_trend: bool,
 }
 
 impl Default for DrawingConfig {
@@ -65,6 +70,8 @@ impl Default for DrawingConfig {
             font_paths: Vec::new(),
             font_dirs: Vec::new(),
             generator: "HarukiBot NEO".to_string(),
+            combo_labels: true,
+            condense_speed_trend: true,
         }
     }
 }
@@ -232,6 +239,7 @@ impl Drawing {
         let active = score.active_notes.clone();
         let notes_snapshot: Vec<NoteData> = score.notes.clone();
         let mut slide_chains = vec![None; notes_snapshot.len()];
+        let combo_bars = cfg.combo_labels.then(|| score.combo_bars());
         for (start, stop) in &segments {
             slide_chains.fill(None);
             let (svg_content, w, h) = self.render_sentence(
@@ -242,6 +250,7 @@ impl Drawing {
                 &active,
                 &notes_snapshot,
                 &mut slide_chains,
+                combo_bars.as_deref(),
             );
             total_width += w;
             if h > max_height {
@@ -620,6 +629,7 @@ impl Drawing {
         active: &[NoteIdx],
         notes_snapshot: &[NoteData],
         slide_chains: &mut [Option<bool>],
+        combo_bars: Option<&[Fraction]>,
     ) -> (String, f64, f64) {
         let cfg = &self.config;
         let bar_start_f = Fraction::from_integer(bar_start as i64);
@@ -691,16 +701,19 @@ impl Drawing {
 
         self.write_bar_and_beat_lines(score, bar_start, bar_stop, bar_stop_f, &mut svg);
 
-        let print_events = self.write_event_flags(
-            score,
-            bar_start,
-            bar_stop,
-            bar_stop_f,
-            &mut svg,
-            &mut speed_lines,
-        );
+        let print_events = self.write_event_flags(score, bar_start, bar_stop, bar_stop_f, &mut svg);
+        for mark in speed_marks(cfg, score, bar_start_f, bar_stop_f) {
+            write_speed_mark(&mark, cfg, &mut speed_lines);
+        }
 
-        self.write_event_texts(score, &print_events, bar_start_f, bar_stop_f, &mut svg);
+        self.write_event_texts(
+            score,
+            &print_events,
+            bar_start_f,
+            bar_stop_f,
+            combo_bars,
+            &mut svg,
+        );
 
         self.write_lyrics(score, lyric, bar_start_f, bar_stop_f, &mut svg);
 
@@ -1029,7 +1042,6 @@ impl Drawing {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn write_event_flags(
         &self,
         score: &mut Score,
@@ -1037,49 +1049,17 @@ impl Drawing {
         bar_stop: i32,
         bar_stop_fraction: Fraction,
         out: &mut String,
-        speed_lines: &mut String,
     ) -> Vec<Event> {
         let mut print_events = Vec::new();
         for event in sentence_events(score, bar_start, bar_stop) {
-            if let Some(speed) = event.speed {
-                self.write_speed_event(score, &event, speed, bar_stop_fraction, speed_lines);
+            // Speed changes are drawn by `speed_marks`.
+            if event.speed.is_some() {
                 continue;
             }
             merge_print_event(&mut print_events, &event);
             self.write_event_flag(score, &event, bar_stop_fraction, out);
         }
         print_events
-    }
-
-    fn write_speed_event(
-        &self,
-        score: &mut Score,
-        event: &Event,
-        speed: f64,
-        bar_stop: Fraction,
-        out: &mut String,
-    ) {
-        let y = self.config.time_height * score.get_time_delta_f64(event.bar, bar_stop)
-            + self.config.time_padding as f64;
-        let x1 = self.config.lane_padding as f64;
-        let x2 = self.config.lane_width as f64 * self.config.n_lanes as f64 + x1;
-        write!(
-            out,
-            r#"<line x1="{}" y1="{}" x2="{}" y2="{}" class="speed-line"/>"#,
-            round(x1),
-            round(y),
-            round(x2),
-            round(y),
-        )
-        .unwrap();
-        write!(
-            out,
-            r#"<text x="{}" y="{}" class="speed-text">{}x</text>"#,
-            round(x2 - 2.0),
-            round(y - 2.0),
-            format_g(speed),
-        )
-        .unwrap();
     }
 
     fn write_event_flag(
@@ -1112,13 +1092,14 @@ impl Drawing {
         events: &[Event],
         bar_start: Fraction,
         bar_stop: Fraction,
+        combo_bars: Option<&[Fraction]>,
         out: &mut String,
     ) {
         for event in events {
             if !bar_in_sentence(event.bar, bar_start, bar_stop) {
                 continue;
             }
-            let text = event_label(event);
+            let text = event_label(event, combo_bars);
             if text.is_empty() {
                 continue;
             }
@@ -1716,10 +1697,16 @@ fn event_is_special(event: &Event) -> bool {
         || event.text.is_some()
 }
 
-fn event_label(event: &Event) -> String {
+/// Label of a bar line or event flag. `combo_bars` is the sorted output of
+/// [`Score::combo_bars`]; with it, a bar number also shows the combo reached
+/// once every judgment at or before that bar line has been hit.
+pub(crate) fn event_label(event: &Event, combo_bars: Option<&[Fraction]>) -> String {
     let mut parts = Vec::new();
     if event.bar.trunc() == *event.bar.numer() && *event.bar.denom() == 1 {
         parts.push(format!("#{}", format_g(event.bar.to_f64())));
+        if let Some(combo_bars) = combo_bars {
+            parts.push(format!("{} combo", Score::combo_at(combo_bars, event.bar)));
+        }
     }
     if let Some(bpm) = event.bpm {
         parts.push(format!("{} BPM", format_g(bpm.to_f64())));
@@ -1734,6 +1721,158 @@ fn event_label(event: &Event) -> String {
         parts.push(text.clone());
     }
     parts.join(", ")
+}
+
+/// Speed changes at most this many pixels apart form one run, and a run of at
+/// least `SPEED_DENSE_MIN_POINTS` changes is condensed (as the viewer's sus2img).
+const SPEED_DENSE_MAX_GAP: f64 = 16.0;
+const SPEED_DENSE_MIN_POINTS: usize = 4;
+/// Shortest arrow worth drawing, in pixels.
+const SPEED_TREND_MIN_LENGTH: f64 = 12.0;
+
+/// One element of a sentence's speed overlay, in sentence coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SpeedMark {
+    /// A line across the lanes labelled with the speed. A condensed line ends
+    /// or starts a dense run and is dashed.
+    Line { y: f64, speed: f64, condensed: bool },
+    /// An arrow right of the lanes from the first change of a dense run to its last.
+    Arrow { x: f64, from_y: f64, to_y: f64 },
+}
+
+/// Speed overlay of the sentence `bar_start..bar_stop`, shared by the SVG and
+/// raster renderers. Runs of changes that continue past the sentence keep
+/// their grouping, and their arrows are clipped to it.
+pub(crate) fn speed_marks(
+    cfg: &DrawingConfig,
+    score: &mut Score,
+    bar_start: Fraction,
+    bar_stop: Fraction,
+) -> Vec<SpeedMark> {
+    let visible_bottom = cfg.time_height * score.get_time_delta_f64(bar_start, bar_stop)
+        + cfg.time_padding as f64 * 2.0;
+    let visible = |y: f64| (0.0..=visible_bottom).contains(&y);
+    let margin = SPEED_DENSE_MAX_GAP * SPEED_DENSE_MIN_POINTS as f64;
+    let (from, to) = (
+        bar_start - Fraction::from_integer(1),
+        bar_stop + Fraction::from_integer(1),
+    );
+    let changes: Vec<(Fraction, f64)> = score
+        .events
+        .iter()
+        .filter(|event| from <= event.bar && event.bar < to)
+        .filter_map(|event| event.speed.map(|speed| (event.bar, speed)))
+        .collect();
+    let mut points = Vec::with_capacity(changes.len());
+    for (bar, speed) in changes {
+        let y = cfg.time_height * score.get_time_delta_f64(bar, bar_stop) + cfg.time_padding as f64;
+        if -margin <= y && y <= visible_bottom + margin {
+            points.push((y, speed));
+        }
+    }
+    points.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut marks = Vec::new();
+    let line = |&(y, speed): &(f64, f64), condensed| SpeedMark::Line {
+        y,
+        speed,
+        condensed,
+    };
+    let mut start = 0;
+    while start < points.len() {
+        let mut end = start + 1;
+        while end < points.len() && (points[end].0 - points[end - 1].0).abs() <= SPEED_DENSE_MAX_GAP
+        {
+            end += 1;
+        }
+        let run = &points[start..end];
+        start = end;
+        if !cfg.condense_speed_trend || run.len() < SPEED_DENSE_MIN_POINTS {
+            marks.extend(run.iter().filter(|p| visible(p.0)).map(|p| line(p, false)));
+            continue;
+        }
+        let (head, tail) = (&run[0], &run[run.len() - 1]);
+        marks.extend(
+            [head, tail]
+                .into_iter()
+                .filter(|p| visible(p.0))
+                .map(|p| line(p, true)),
+        );
+        let (from_y, to_y) = (
+            head.0.clamp(0.0, visible_bottom),
+            tail.0.clamp(0.0, visible_bottom),
+        );
+        if (from_y - to_y).abs() >= SPEED_TREND_MIN_LENGTH {
+            marks.push(SpeedMark::Arrow {
+                x: cfg.lane_width as f64 * cfg.n_lanes as f64 + cfg.lane_padding as f64 * 1.5,
+                from_y,
+                to_y,
+            });
+        }
+    }
+    marks
+}
+
+/// Shaft end and the three corners of the head of a speed trend arrow.
+pub(crate) fn speed_arrow_geometry(x: f64, from_y: f64, to_y: f64) -> (f64, [(f64, f64); 3]) {
+    let direction = (to_y - from_y).signum();
+    let base = to_y - direction * 8.0;
+    (
+        to_y - direction * 7.0,
+        [(x, to_y), (x - 4.0, base), (x + 4.0, base)],
+    )
+}
+
+fn write_speed_mark(mark: &SpeedMark, cfg: &DrawingConfig, out: &mut String) {
+    match *mark {
+        SpeedMark::Line {
+            y,
+            speed,
+            condensed,
+        } => {
+            let x1 = cfg.lane_padding as f64;
+            let x2 = cfg.lane_width as f64 * cfg.n_lanes as f64 + x1;
+            write!(
+                out,
+                r#"<line x1="{}" y1="{}" x2="{}" y2="{}" class="{}"/>"#,
+                round(x1),
+                round(y),
+                round(x2),
+                round(y),
+                if condensed {
+                    "speed-line-condensed"
+                } else {
+                    "speed-line"
+                },
+            )
+            .unwrap();
+            write!(
+                out,
+                r#"<text x="{}" y="{}" class="speed-text">{}x</text>"#,
+                round(x2 - 2.0),
+                round(y - 2.0),
+                format_g(speed),
+            )
+            .unwrap();
+        }
+        SpeedMark::Arrow { x, from_y, to_y } => {
+            let (shaft_end, head) = speed_arrow_geometry(x, from_y, to_y);
+            write!(
+                out,
+                r#"<line x1="{x}" y1="{}" x2="{x}" y2="{}" class="speed-trend-line"/><polygon points="{},{} {},{} {},{}" class="speed-trend-head"/>"#,
+                round(from_y),
+                round(shaft_end),
+                round(head[0].0),
+                round(head[0].1),
+                round(head[1].0),
+                round(head[1].1),
+                round(head[2].0),
+                round(head[2].1),
+                x = round(x),
+            )
+            .unwrap();
+        }
+    }
 }
 
 fn bar_in_sentence(bar: Fraction, bar_start: Fraction, bar_stop: Fraction) -> bool {
