@@ -88,3 +88,45 @@ fn speed_arrow_points_from_the_first_change_to_the_last() {
     // Later changes are higher up, so the tip is above the base.
     assert!(points[0].1 < points[1].1 && points[1].1 == points[2].1);
 }
+
+/// Baselines of the speed labels in an SVG, in document order.
+fn speed_label_baselines(svg: &str) -> Vec<i64> {
+    svg.match_indices(r#"class="speed-text""#)
+        .map(|(at, _)| {
+            let tag = &svg[svg[..at].rfind("<text").unwrap()..at];
+            let y = tag.split(r#"y=""#).nth(1).unwrap();
+            y[..y.find('"').unwrap()].parse().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn close_speed_labels_do_not_overlap() {
+    for til in [
+        // A jump and its return one tick apart, and a lone change far away.
+        r#""1'0:10000, 1'1:0.5, 3'0:1.0""#,
+        // Three changes too few to condense, each about 4 px apart.
+        r#""1'0:2.0, 1'10:3.0, 1'20:4.0""#,
+    ] {
+        let chart = format!(
+            "#00002: 4\n#BPM01: 120\n#00008: 01\n#TIL00: {til}\n#HISPEED 00\n#00012:11\n#00412:11\n"
+        );
+        let svg = drawing().svg(&mut Score::parse(&chart), None);
+        let mut baselines = speed_label_baselines(&svg);
+        baselines.sort_unstable();
+        assert!(baselines.len() >= 2, "{svg}");
+        for pair in baselines.windows(2) {
+            assert!(pair[1] - pair[0] >= 11, "{til}: {baselines:?}");
+        }
+    }
+
+    // A label with room keeps its place just above its line.
+    let svg = drawing().svg(&mut Score::parse(DENSE_SPEEDS), None);
+    let line = svg.split(r#"class="speed-line""#).next().unwrap();
+    let line_y: i64 = {
+        let tag = &line[line.rfind("<line").unwrap()..];
+        let y = tag.split(r#"y1=""#).nth(1).unwrap();
+        y[..y.find('"').unwrap()].parse().unwrap()
+    };
+    assert!(speed_label_baselines(&svg).contains(&(line_y - 2)));
+}

@@ -37,7 +37,7 @@ Both counts use the current score. After a rebase, hold ticks follow the new bar
 
 ## Chart overlays
 
-Both SVG and raster output write the combo at each bar line just under the line, left-aligned at the page edge, so it stays clear of the right-aligned tick labels and the rotated bar number. A judgment exactly on the line counts. A run of at least four speed changes, each within 16 px of the previous one, is drawn as dashed lines at its first and last change joined by an arrow to the right of the lanes. Isolated changes keep their solid line.
+Both SVG and raster output write the combo at each bar line just under the line, left-aligned at the page edge, so it stays clear of the right-aligned tick labels and the rotated bar number. A judgment exactly on the line counts. A run of at least four speed changes, each within 16 px of the previous one, is drawn as dashed lines at its first and last change joined by an arrow to the right of the lanes. Isolated changes keep their solid line. When two labelled lines are closer than a label's height, the lower label moves under its line, and a third is pushed up clear of the others.
 
 | Option | Rust `DrawingConfig` | CLI | Python `Drawing` | WebAssembly `Drawing` |
 |---|---|---|---|---|

@@ -1756,9 +1756,14 @@ const SPEED_TREND_MIN_LENGTH: f64 = 12.0;
 /// One element of a sentence's speed overlay, in sentence coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum SpeedMark {
-    /// A line across the lanes labelled with the speed. A condensed line ends
-    /// or starts a dense run and is dashed.
-    Line { y: f64, speed: f64, condensed: bool },
+    /// A line across the lanes labelled with the speed at baseline `label_y`.
+    /// A condensed line ends or starts a dense run and is dashed.
+    Line {
+        y: f64,
+        label_y: f64,
+        speed: f64,
+        condensed: bool,
+    },
     /// An arrow right of the lanes from the first change of a dense run to its last.
     Arrow { x: f64, from_y: f64, to_y: f64 },
 }
@@ -1798,6 +1803,7 @@ pub(crate) fn speed_marks(
     let mut marks = Vec::new();
     let line = |&(y, speed): &(f64, f64), condensed| SpeedMark::Line {
         y,
+        label_y: y - 2.0,
         speed,
         condensed,
     };
@@ -1833,7 +1839,45 @@ pub(crate) fn speed_marks(
             });
         }
     }
+    place_speed_labels(&mut marks);
     marks
+}
+
+/// Height a speed label needs, in pixels: the 12px text plus a pixel.
+const SPEED_LABEL_HEIGHT: f64 = 11.0;
+
+/// Keep speed labels from overlapping, from the bottom of the sentence up.
+/// A label sits just above its line unless the next line up is too close, in
+/// which case it moves just under its own line. When that collides too, it is
+/// pushed up just clear of the label below.
+fn place_speed_labels(marks: &mut [SpeedMark]) {
+    let mut lines: Vec<(usize, f64)> = marks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, mark)| match mark {
+            SpeedMark::Line { y, .. } => Some((i, *y)),
+            SpeedMark::Arrow { .. } => None,
+        })
+        .collect();
+    lines.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // The lowest baseline the next label up may use.
+    let mut limit = f64::INFINITY;
+    for k in 0..lines.len() {
+        let (index, y) = lines[k];
+        let crowded = lines
+            .get(k + 1)
+            .is_some_and(|&(_, above)| y - above < SPEED_LABEL_HEIGHT + 2.0);
+        let below = y + SPEED_LABEL_HEIGHT;
+        let baseline = if crowded && below <= limit {
+            below
+        } else {
+            (y - 2.0).min(limit)
+        };
+        if let SpeedMark::Line { label_y, .. } = &mut marks[index] {
+            *label_y = baseline;
+        }
+        limit = baseline - SPEED_LABEL_HEIGHT;
+    }
 }
 
 /// Shaft end and the three corners of the head of a speed trend arrow.
@@ -1850,6 +1894,7 @@ fn write_speed_mark(mark: &SpeedMark, cfg: &DrawingConfig, out: &mut String) {
     match *mark {
         SpeedMark::Line {
             y,
+            label_y,
             speed,
             condensed,
         } => {
@@ -1873,7 +1918,7 @@ fn write_speed_mark(mark: &SpeedMark, cfg: &DrawingConfig, out: &mut String) {
                 out,
                 r#"<text x="{}" y="{}" class="speed-text">{}x</text>"#,
                 round(x2 - 2.0),
-                round(y - 2.0),
+                round(label_y),
                 format_g(speed),
             )
             .unwrap();

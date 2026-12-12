@@ -1109,14 +1109,16 @@ impl<'a> DirectRenderer<'a> {
             match *mark {
                 SpeedMark::Line {
                     y,
+                    label_y,
                     speed,
                     condensed: false,
                 } => {
                     self.draw_line(canvas, x1, y, x2, y, "speed-line", magenta, 1.0);
-                    self.draw_speed_text(canvas, speed, x2, y);
+                    self.draw_speed_text(canvas, speed, x2, label_y);
                 }
                 SpeedMark::Line {
                     y,
+                    label_y,
                     speed,
                     condensed: true,
                 } => {
@@ -1127,7 +1129,7 @@ impl<'a> DirectRenderer<'a> {
                         self.draw_line(canvas, x, y, end, y, "speed-line-condensed", magenta, 1.0);
                         x += 9.0;
                     }
-                    self.draw_speed_text(canvas, speed, x2, y);
+                    self.draw_speed_text(canvas, speed, x2, label_y);
                 }
                 SpeedMark::Arrow { x, from_y, to_y } => {
                     let (shaft_end, head) = speed_arrow_geometry(x, from_y, to_y);
@@ -1152,12 +1154,12 @@ impl<'a> DirectRenderer<'a> {
         }
     }
 
-    fn draw_speed_text(&self, canvas: &mut Canvas<'_>, speed: f64, x2: f64, y: f64) {
+    fn draw_speed_text(&self, canvas: &mut Canvas<'_>, speed: f64, x2: f64, baseline: f64) {
         self.draw_text(
             canvas,
             &format!("{}x", format_g(speed)),
             x2 - 2.0,
-            y - 2.0,
+            baseline,
             "speed-text",
             TextDefaults::new(RGBA::rgb(0xff, 0x33, 0xff), 12.0, 400),
             TextAnchor::End,
