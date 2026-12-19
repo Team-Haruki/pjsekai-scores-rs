@@ -1293,18 +1293,18 @@ impl Drawing {
             + cfg.lane_padding as f64
             + spp;
 
-        // The quadratic control point holds the centre at the start (ease
-        // in) or end (ease out). Its width is the mean of the endpoint
-        // widths, so the width varies linearly even when the centre eases.
-        let centre = match curve_direction {
-            Some(DirectionalType::EaseIn) => (l0_x + r0_x) / 2.0,
-            Some(DirectionalType::EaseOut | DirectionalType::EaseOutAlt) => (l1_x + r1_x) / 2.0,
+        // The client drives a segment's centre and width with the same eased
+        // progress, so each edge eases between its own endpoints. An edge whose
+        // endpoints share a lane stays straight. The quadratic control point
+        // holds the edge at its start (ease in) or end (ease out).
+        let (l_control, r_control) = match curve_direction {
+            Some(DirectionalType::EaseIn) => (l0_x, r0_x),
+            Some(DirectionalType::EaseOut | DirectionalType::EaseOutAlt) => (l1_x, r1_x),
             _ => {
                 let straight = |a, b| [(a, y_0), (a, y_0), (b, y_1), (b, y_1)];
                 return (straight(l0_x, l1_x), straight(r0_x, r1_x));
             }
         };
-        let half_width = (r0_x - l0_x + r1_x - l1_x) / 4.0;
         // Elevate each quadratic to a cubic with time linear in the parameter.
         let edge = |x0, x1, control| {
             [
@@ -1314,10 +1314,7 @@ impl Drawing {
                 (x1, y_1),
             ]
         };
-        (
-            edge(l0_x, l1_x, centre - half_width),
-            edge(r0_x, r1_x, centre + half_width),
-        )
+        (edge(l0_x, l1_x, l_control), edge(r0_x, r1_x, r_control))
     }
 
     fn write_note_image(
@@ -2162,7 +2159,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eased_cubics_have_quadratic_centres_and_linear_width_in_time() {
+    fn eased_cubics_ease_centre_and_width_together() {
         let drawing = Drawing::new(None, None, false, None, None, None);
         for code in [2, 5, 6] {
             let mut score = Score::parse(&format!("#000320:12\n#00052:{code}2\n#001380:24"));
@@ -2180,10 +2177,35 @@ mod tests {
                 // Centres at lanes 1 and 8. The path is inset on both edges.
                 let centre = drawing.config.lane_padding as f64
                     + drawing.config.lane_width as f64 * (1.0 + 7.0 * eased);
-                let width = drawing.config.lane_width as f64 * (2.0 + 2.0 * t)
+                let width = drawing.config.lane_width as f64 * (2.0 + 2.0 * eased)
                     + 2.0 * drawing.config.slide_path_padding;
                 assert!(((l + r) / 2.0 - centre).abs() < 1e-9);
                 assert!((r - l - width).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn eased_edges_stay_within_their_endpoints() {
+        let drawing = Drawing::new(None, None, false, None, None, None);
+        // A full-width head narrowing to four lanes against either side.
+        for (tail_lane, code) in ["2", "a"]
+            .into_iter()
+            .flat_map(|lane| [2, 5, 6].map(|code| (lane, code)))
+        {
+            let mut score =
+                Score::parse(&format!("#000320:1c\n#00052:{code}c\n#0013{tail_lane}0:24"));
+            let arena = score.notes.clone();
+            let [start, end] = score.active_notes[..] else {
+                panic!("expected two endpoints")
+            };
+            let (left, right) =
+                drawing.get_bezier_coordinates(&mut score, &arena, start, end, Fraction::one());
+            for edge in [left, right] {
+                let (low, high) = (edge[0].0.min(edge[3].0), edge[0].0.max(edge[3].0));
+                for (x, _) in edge {
+                    assert!((low - 1e-9..=high + 1e-9).contains(&x));
+                }
             }
         }
     }
